@@ -2005,16 +2005,50 @@ namespace IntegradorFlexForce.Services
             if (string.IsNullOrWhiteSpace(deltaCondicion)) return sqlBase;
             string sql = sqlBase.Trim().TrimEnd(';');
 
-            int orderIdx = sql.LastIndexOf("ORDER BY", StringComparison.OrdinalIgnoreCase);
-            string head = orderIdx >= 0 ? sql.Substring(0, orderIdx).TrimEnd() : sql;
-            string tail = orderIdx >= 0 ? " " + sql.Substring(orderIdx).Trim() : "";
+            // Escanear al nivel superior (depth == 0, fuera de CTEs / OUTER APPLY / paréntesis)
+            // para ubicar correctamente un posible ORDER BY final y si ya existe un WHERE principal.
+            int depth = 0;
+            bool inString = false;
+            int topLevelOrderByIdx = -1;
+            bool hasTopLevelWhere = false;
 
-            // Evaluar si el bloque principal (después del último ')') ya tiene WHERE
-            int lastCloseParen = head.LastIndexOf(')');
-            string mainQueryPart = lastCloseParen >= 0 ? head.Substring(lastCloseParen) : head;
-            bool hasWhere = mainQueryPart.IndexOf("WHERE", StringComparison.OrdinalIgnoreCase) >= 0;
+            for (int i = 0; i < sql.Length; i++)
+            {
+                char ch = sql[i];
+                if (ch == '\'')
+                {
+                    inString = !inString;
+                    continue;
+                }
+                if (inString) continue;
 
-            return hasWhere
+                if (ch == '(') { depth++; continue; }
+                if (ch == ')') { if (depth > 0) depth--; continue; }
+
+                if (depth == 0)
+                {
+                    bool prevBoundary = i == 0 || !char.IsLetterOrDigit(sql[i - 1]) && sql[i - 1] != '_';
+                    if (!prevBoundary) continue;
+
+                    if (i + 5 <= sql.Length &&
+                        string.Compare(sql, i, "WHERE", 0, 5, StringComparison.OrdinalIgnoreCase) == 0 &&
+                        (i + 5 == sql.Length || (!char.IsLetterOrDigit(sql[i + 5]) && sql[i + 5] != '_')))
+                    {
+                        hasTopLevelWhere = true;
+                    }
+                    else if (i + 8 <= sql.Length &&
+                             string.Compare(sql, i, "ORDER BY", 0, 8, StringComparison.OrdinalIgnoreCase) == 0 &&
+                             (i + 8 == sql.Length || (!char.IsLetterOrDigit(sql[i + 8]) && sql[i + 8] != '_')))
+                    {
+                        topLevelOrderByIdx = i;
+                    }
+                }
+            }
+
+            string head = topLevelOrderByIdx >= 0 ? sql.Substring(0, topLevelOrderByIdx).TrimEnd() : sql;
+            string tail = topLevelOrderByIdx >= 0 ? " " + sql.Substring(topLevelOrderByIdx).Trim() : "";
+
+            return hasTopLevelWhere
                 ? $"{head} AND {deltaCondicion}{tail};"
                 : $"{head} WHERE {deltaCondicion}{tail};";
         }
