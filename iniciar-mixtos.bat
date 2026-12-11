@@ -1,6 +1,7 @@
 @echo off
 title Integrador Flex-Force [GVD MIXTOS - Puerto 5050]
 cd /d "%~dp0"
+set ASPNETCORE_ENVIRONMENT=Production
 echo =====================================================================
 echo   INTEGRADOR FLEX-FORCE  ^|  EMPRESA: GVD MIXTOS
 echo   Origen : 192.168.2.16 (digalimenta41)
@@ -14,6 +15,6 @@ if exist "%~dp0publish\IntegradorFlexForce.exe" (
 ) else if exist "%~dp0IntegradorFlexForce.exe" (
     IntegradorFlexForce.exe --environment Production --urls "http://*:5050"
 ) else (
-    dotnet run --project "%~dp0IntegradorFlexForce.csproj" --environment Production --urls "http://*:5050"
+    dotnet run --project "%~dp0IntegradorFlexForce.csproj" -- --environment Production --urls="http://*:5050"
 )
 pause
