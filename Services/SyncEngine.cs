@@ -419,6 +419,7 @@ namespace IntegradorFlexForce.Services
                 "cat_Distrito",
                 "rut_DiaSemana",
                 "cat_TipoPersona",
+                "cat_TipoDocIdentidad",
                 "cat_TipoDireccion",
                 "cat_Moneda",
                 "Moneda",
