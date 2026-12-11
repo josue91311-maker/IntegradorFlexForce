@@ -225,6 +225,55 @@
             line-height: 1.45;
         }
 
+        .sidebar-empresa-box {
+            margin: 0 14px 14px;
+            padding: 11px 12px;
+            border-radius: 11px;
+            background: rgba(15, 23, 42, 0.65);
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            color: #f8fafc;
+        }
+        .sidebar-empresa-top {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            font-weight: 800;
+            letter-spacing: 0.01em;
+        }
+        .sidebar-empresa-dot {
+            width: 9px;
+            height: 9px;
+            border-radius: 50%;
+            background: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28);
+            flex-shrink: 0;
+        }
+        .sidebar-empresa-route {
+            margin-top: 4px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 10.5px;
+            color: #94a3b8;
+            word-break: break-all;
+            line-height: 1.35;
+        }
+        .sidebar-empresa-select {
+            margin-top: 8px;
+            width: 100%;
+            padding: 6px 8px;
+            border-radius: 7px;
+            border: 1px solid rgba(148, 163, 184, 0.3);
+            background: #1e293b;
+            color: #f1f5f9;
+            font-size: 11.5px;
+            font-weight: 700;
+            cursor: pointer;
+            outline: none;
+        }
+        .sidebar-empresa-select:hover {
+            border-color: #60a5fa;
+        }
+
         /* ==============================================================
            CONTENEDOR PRINCIPAL DERECHO
            ============================================================== */
@@ -2381,8 +2430,17 @@
             </div>
             <div class="brand-text">
                 <h2>Force ETL</h2>
-                <span>Integrador ERP</span>
+                <span id="sidebarBrandSub">Integrador ERP</span>
             </div>
+        </div>
+
+        <div class="sidebar-empresa-box" id="sidebarEmpresaBox">
+            <div class="sidebar-empresa-top">
+                <span class="sidebar-empresa-dot" id="sidebarEmpresaDot"></span>
+                <span id="sidebarEmpresaNombre">Cargando empresa...</span>
+            </div>
+            <div class="sidebar-empresa-route" id="sidebarEmpresaRoute">--- ➔ ---</div>
+            <select id="sidebarEmpresaSelect" class="sidebar-empresa-select" title="Cambiar de instancia / empresa" onchange="cambiarInstanciaEmpresa(this.value)" style="display:none;"></select>
         </div>
 
         <nav class="sidebar-nav">
@@ -6763,8 +6821,9 @@
             if (pill) pill.className = 'hub-mode-pill ' + (isAuto ? 'auto' : 'manual');
             if (title) title.textContent = isAuto ? 'AUTOMÁTICO ACTIVO' : 'MODO MANUAL';
             if (detail) {
+                const dbDestLbl = (window.EMPRESA_INFO && window.EMPRESA_INFO.bdDestino) ? window.EMPRESA_INFO.bdDestino : 'BDForceGVD';
                 detail.textContent = isAuto
-                    ? `Sincronización periódica cada ${configGlobalCache.intervaloMinutos} min · Ventana ${configGlobalCache.horaInicioVentana} a ${configGlobalCache.horaFinVentana} · BDForceGVD al día`
+                    ? `Sincronización periódica cada ${configGlobalCache.intervaloMinutos} min · Ventana ${configGlobalCache.horaInicioVentana} a ${configGlobalCache.horaFinVentana} · ${dbDestLbl} al día`
                     : 'Sincronización automática en pausa. Los datos se actualizan bajo demanda con el botón "Sincronizar".';
             }
             if (btnText) btnText.textContent = isAuto ? 'Pausar Automático' : 'Activar Automático';
@@ -11802,7 +11861,7 @@ async function ejecutarSincronizacion(modo) {
             banner.innerHTML = `
                 <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px;">
                     <div>
-                        <strong>SQL Force Nuevo (BDForceGVD):</strong> ${r.forceOk ? '✅' : '❌'} ${escapeHtmlTradde(r.forceMensaje)} (${Number(r.forceLatenciaMs || 0).toFixed(1)} ms)
+                        <strong>SQL Force Nuevo (${escapeHtmlTradde((window.EMPRESA_INFO && window.EMPRESA_INFO.bdDestino) || 'BDForceGVD')}):</strong> ${r.forceOk ? '✅' : '❌'} ${escapeHtmlTradde(r.forceMensaje)} (${Number(r.forceLatenciaMs || 0).toFixed(1)} ms)
                         &nbsp;&nbsp;|&nbsp;&nbsp;
                         <strong>MongoDB:</strong> ${r.mongoOk ? '✅' : '❌'} ${escapeHtmlTradde(r.mongoMensaje)} (${Number(r.mongoLatenciaMs || 0).toFixed(1)} ms)
                     </div>
@@ -12041,6 +12100,84 @@ async function ejecutarSincronizacion(modo) {
             mostrarToast('Error limpiando logs: ' + err.message, 'error');
         }
     }
+
+    // =========================================================================
+    // PERFIL MULTI-EMPRESA E INTERCAMBIADOR RÁPIDO DE INSTANCIAS
+    // =========================================================================
+    window.EMPRESA_INFO = null;
+
+    function cambiarInstanciaEmpresa(puertoDestino) {
+        if (!puertoDestino) return;
+        const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
+        if (String(puertoDestino) === String(currentPort)) return;
+        const targetUrl = `${window.location.protocol}//${window.location.hostname}:${puertoDestino}${window.location.pathname}`;
+        window.location.href = targetUrl;
+    }
+
+    async function cargarPerfilEmpresaActiva() {
+        try {
+            const resp = await fetch('/api/sync/empresa-info');
+            if (!resp.ok) return;
+            const info = await resp.json();
+            window.EMPRESA_INFO = info;
+
+            const nombre = info.nombre || 'GVD Mixtos';
+            const bdSrc = info.bdFuente || 'digalimenta41';
+            const bdDst = info.bdDestino || 'BDForceGVD';
+            const mongoDb = info.mongoDatabase || 'tradde-mixtos';
+            const color = info.colorPrimario || '#2563eb';
+
+            document.title = `Force ETL · ${nombre} (${bdSrc} → ${bdDst})`;
+
+            const lblNom = document.getElementById('sidebarEmpresaNombre');
+            const lblRoute = document.getElementById('sidebarEmpresaRoute');
+            const dot = document.getElementById('sidebarEmpresaDot');
+            const brandSub = document.getElementById('sidebarBrandSub');
+
+            if (lblNom) lblNom.textContent = `🏢 ${nombre}`;
+            if (lblRoute) lblRoute.textContent = `${bdSrc} ➔ ${bdDst}`;
+            if (brandSub) brandSub.textContent = nombre;
+            if (dot) {
+                dot.style.background = color;
+                dot.style.boxShadow = `0 0 0 3px ${color}44`;
+            }
+
+            // Poblar selector rápido de instancias (puertos aislados)
+            const sel = document.getElementById('sidebarEmpresaSelect');
+            const instancias = Array.isArray(info.instancias) ? info.instancias : [];
+            if (sel && instancias.length > 1) {
+                const currentPort = window.location.port;
+                sel.innerHTML = instancias.map(inst => {
+                    const isActive = (inst.codigo && info.codigo && inst.codigo.toUpperCase() === info.codigo.toUpperCase())
+                        || (currentPort && String(inst.puerto) === String(currentPort));
+                    return `<option value="${inst.puerto}" ${isActive ? 'selected' : ''}>⇄ ${escapeHtmlTradde(inst.nombre)} (:${inst.puerto})</option>`;
+                }).join('');
+                sel.style.display = 'block';
+            }
+
+            // Reemplazar dinámicamente etiquetas visuales de BD en todas las vistas cuando se abre otra empresa (ej. VegaAllnes)
+            if (bdSrc !== 'digalimenta41' || bdDst !== 'BDForceGVD' || mongoDb !== 'tradde-mixtos') {
+                const rootMain = document.querySelector('main.app-content') || document.body;
+                const walker = document.createTreeWalker(rootMain, NodeFilter.SHOW_TEXT, null);
+                let node;
+                while ((node = walker.nextNode())) {
+                    const parentTag = node.parentNode && node.parentNode.nodeName;
+                    if (parentTag === 'SCRIPT' || parentTag === 'STYLE') continue;
+                    let v = node.nodeValue;
+                    if (!v) continue;
+                    let changed = false;
+                    if (v.includes('digalimenta41')) { v = v.replace(/digalimenta41/g, bdSrc); changed = true; }
+                    if (v.includes('BDForceGVD')) { v = v.replace(/BDForceGVD/g, bdDst); changed = true; }
+                    if (v.includes('tradde-mixtos')) { v = v.replace(/tradde-mixtos/g, mongoDb); changed = true; }
+                    if (changed) node.nodeValue = v;
+                }
+            }
+        } catch (e) {
+            console.warn('No se pudo cargar empresa-info:', e);
+        }
+    }
+
+    cargarPerfilEmpresaActiva();
 
 </script>
 </body>

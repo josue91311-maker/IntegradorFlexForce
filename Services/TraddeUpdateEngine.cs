@@ -21,6 +21,9 @@ namespace IntegradorFlexForce.Services
     public class TraddeUpdateEngine
     {
         private readonly string _sqlForceConnectionString;
+        private readonly string _forceDbName;
+        private readonly string _empresaCodigo;
+        private readonly bool _filtrarSolo6AlmacenesMixtos;
         private readonly ILogger<TraddeUpdateEngine> _logger;
         private readonly string _configFilePath;
         private readonly string _logsDirPath;
@@ -62,8 +65,51 @@ namespace IntegradorFlexForce.Services
             _sqlForceConnectionString = configuration.GetConnectionString("ForceGVD")
                 ?? throw new InvalidOperationException("Falta ConnectionStrings:ForceGVD en appsettings.json");
 
-            _configFilePath = Path.Combine(AppContext.BaseDirectory, "tradde_update_config.json");
-            _logsDirPath = Path.Combine(AppContext.BaseDirectory, "logs_tradde");
+            var rawForceDb = new SqlConnectionStringBuilder(_sqlForceConnectionString).InitialCatalog;
+            _forceDbName = string.IsNullOrWhiteSpace(rawForceDb) ? "BDForceGVD" : rawForceDb.Trim();
+
+            _empresaCodigo = (configuration["EmpresaProfile:Codigo"] ?? "MIXTOS").Trim();
+            if (string.IsNullOrWhiteSpace(_empresaCodigo)) _empresaCodigo = "MIXTOS";
+
+            _filtrarSolo6AlmacenesMixtos = !bool.TryParse(configuration["TraddeUpdate:FiltrarSolo6AlmacenesMixtos"], out bool f6) || f6;
+
+            string? configuredDataDir = configuration["EmpresaProfile:DataDirectory"];
+            string dataDir = string.IsNullOrWhiteSpace(configuredDataDir)
+                ? Path.Combine(AppContext.BaseDirectory, "instancias_data", _empresaCodigo)
+                : (Path.IsPathRooted(configuredDataDir)
+                    ? configuredDataDir
+                    : Path.Combine(AppContext.BaseDirectory, configuredDataDir));
+
+            try { Directory.CreateDirectory(dataDir); } catch { }
+
+            _configFilePath = Path.Combine(dataDir, "tradde_update_config.json");
+            _logsDirPath = Path.Combine(dataDir, "logs_tradde");
+
+            // Migración transparente sin pérdida para la empresa inicial (Mixtos) si tenía config/logs en la raíz
+            if (_empresaCodigo.Equals("MIXTOS", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    string legacyConfig = Path.Combine(AppContext.BaseDirectory, "tradde_update_config.json");
+                    if (!File.Exists(_configFilePath) && File.Exists(legacyConfig))
+                        File.Copy(legacyConfig, _configFilePath, overwrite: false);
+
+                    string legacyLogs = Path.Combine(AppContext.BaseDirectory, "logs_tradde");
+                    if (!Directory.Exists(_logsDirPath) && Directory.Exists(legacyLogs))
+                    {
+                        Directory.CreateDirectory(_logsDirPath);
+                        foreach (var lf in Directory.GetFiles(legacyLogs, "tradde_*.jsonl"))
+                        {
+                            string destLf = Path.Combine(_logsDirPath, Path.GetFileName(lf));
+                            if (!File.Exists(destLf)) File.Copy(lf, destLf, overwrite: false);
+                        }
+                    }
+                }
+                catch (Exception exMig)
+                {
+                    _logger.LogWarning(exMig, "No se pudo migrar configuración previa de TraddeUpdate para Mixtos.");
+                }
+            }
 
             string defaultMongoConn = configuration.GetConnectionString("MongoTradde")
                 ?? "mongodb://192.168.2.125:27020/?directConnection=true";
@@ -1051,8 +1097,8 @@ namespace IntegradorFlexForce.Services
             step.FaseActual = modoMasivoSinBorrar
                 ? "Modo MASIVO (Sin Borrar): validando diferencias contra MongoDB..."
                 : (deltaDesde.HasValue
-                    ? $"Modo DELTA desde {deltaDesde.Value:dd/MM HH:mm} (BDForceGVD)..."
-                    : "Modo FULL: conectando a Force Nuevo (BDForceGVD)...");
+                    ? $"Modo DELTA desde {deltaDesde.Value:dd/MM HH:mm} ({_forceDbName})..."
+                    : $"Modo FULL: conectando a Force Nuevo ({_forceDbName})...");
             step.UltimoOrigenDisparo = origen;
             step.UltimoModoEjecutado = _activeRunModoEjecutado;
             step.UltimoError = null;
@@ -2145,7 +2191,7 @@ namespace IntegradorFlexForce.Services
             }
 
             // 3. Streaming desde Force Nuevo comparando Hash64 y preparando lotes BulkWrite paralelos
-            step.FaseActual = $"[MASIVO] Comparando BDForceGVD vs {hashesMongo.Count:N0} docs en MongoDB...";
+            step.FaseActual = $"[MASIVO] Comparando {_forceDbName} vs {hashesMongo.Count:N0} docs en MongoDB...";
             step.ProgresoPorcentaje = 32;
 
             const int batchSize = 3000;
@@ -2264,7 +2310,7 @@ namespace IntegradorFlexForce.Services
 
             step.FaseActual = deltaDesde.HasValue
                 ? $"Consultando cambios DELTA desde {deltaDesde.Value:dd/MM HH:mm}..."
-                : "Extrayendo catálogo completo desde BDForceGVD...";
+                : $"Extrayendo catálogo completo desde {_forceDbName}...";
             step.ProgresoPorcentaje = 20;
 
             using var conn = new SqlConnection(_sqlForceConnectionString);
@@ -2356,7 +2402,7 @@ namespace IntegradorFlexForce.Services
             BsonDocument? sampleDoc = null;
             long leidos = 0, insertados = 0;
 
-            step.FaseActual = "Leyendo en streaming desde BDForceGVD...";
+            step.FaseActual = $"Leyendo en streaming desde {_forceDbName}...";
             step.ProgresoPorcentaje = 20;
 
             using (var conn = new SqlConnection(_sqlForceConnectionString))
@@ -2459,12 +2505,23 @@ namespace IntegradorFlexForce.Services
         }
 
         // =========================================================================
-        // PATRÓN 3: STOCK RADAR (nestle_radar_stock - 6 ALMACENES CENTRALES)
+        // PATRÓN 3: STOCK RADAR (nestle_radar_stock - ALMACENES CENTRALES / ACTIVOS)
         // =========================================================================
         private async Task<(long Leidos, long Insertados, long Actualizados)> SyncRadarStockAsync(
             TraddeStepStatusDto step, IMongoDatabase db, CancellationToken ct)
         {
-            const string sqlStock = @"
+            string filtroAlmacenSql = _filtrarSolo6AlmacenesMixtos
+                ? @"a.Nombre IN (
+                    'ALMACEN CENTRAL NORTE',
+                    'ALMACEN CENTRAL CENTRO',
+                    'ALMACEN CENTRAL ESTE',
+                    'ALMACEN CENTRAL SUR',
+                    'ALMACEN CENTRAL PRINCIPAL',
+                    'ALMACEN CENTRAL HUAURA'
+                )"
+                : "ISNULL(a.Estado, 1) = 1 AND ISNULL(a.Eliminado, 0) = 0 AND ISNULL(a.EsTransito, 0) = 0";
+
+            string sqlStock = $@"
                 SELECT pp.ID AS ID_Producto,
                        s.ID AS IDSucursal,
                        CAST(ISNULL(p.StockFisico, 0) AS int) AS StockUnidad,
@@ -2473,14 +2530,7 @@ namespace IntegradorFlexForce.Services
                 INNER JOIN dbo.prd_Producto pp WITH (NOLOCK) ON p.IDProducto = pp.ID
                 INNER JOIN dbo.inv_Almacen a WITH (NOLOCK) ON a.ID = p.IDAlmacen
                 INNER JOIN dbo.cat_Sucursal s WITH (NOLOCK) ON s.ID = a.IDSucursal
-                WHERE a.Nombre IN (
-                    'ALMACEN CENTRAL NORTE',
-                    'ALMACEN CENTRAL CENTRO',
-                    'ALMACEN CENTRAL ESTE',
-                    'ALMACEN CENTRAL SUR',
-                    'ALMACEN CENTRAL PRINCIPAL',
-                    'ALMACEN CENTRAL HUAURA'
-                )
+                WHERE {filtroAlmacenSql}
                   AND ISNULL(pp.Eliminado, 0) = 0;";
 
             var col = db.GetCollection<BsonDocument>("nestle_radar_stock");
@@ -2749,7 +2799,7 @@ namespace IntegradorFlexForce.Services
             long leidos = 0;
             var nowBson = new BsonDateTime(DateTime.UtcNow);
 
-            step.FaseActual = "Extrayendo escalas de precios activas desde BDForceGVD...";
+            step.FaseActual = $"Extrayendo escalas de precios activas desde {_forceDbName}...";
             step.ProgresoPorcentaje = 30;
 
             using (var conn = new SqlConnection(_sqlForceConnectionString))
@@ -2884,7 +2934,7 @@ namespace IntegradorFlexForce.Services
                 }
 
                 RegistrarEvento("VALIDACION", "Validador Force vs Mongo", "INFO", "MANUAL",
-                    $"🔍 Validando {objetivos.Count} paso(s) entre BDForceGVD y MongoDB...");
+                    $"🔍 Validando {objetivos.Count} paso(s) entre {_forceDbName} y MongoDB...");
 
                 var db = ObtenerMongoDb();
                 using var sem = new SemaphoreSlim(6);
@@ -2950,7 +3000,7 @@ namespace IntegradorFlexForce.Services
             return ObtenerDashboardSnapshot();
         }
 
-        private static string ObtenerSqlConteoPaso(string stepKey) => stepKey switch
+        private string ObtenerSqlConteoPaso(string stepKey) => stepKey switch
         {
             "cli_departamentos" => "SELECT COUNT(1) FROM dbo.cat_Departamento WITH (NOLOCK);",
             "cli_provincias" => "SELECT COUNT(1) FROM dbo.cat_Provincia WITH (NOLOCK);",
@@ -2983,12 +3033,20 @@ namespace IntegradorFlexForce.Services
             "vnd_conversion" => "SELECT COUNT(1) FROM dbo.vnd_Vendedor WITH (NOLOCK) WHERE ISNULL(Eliminado, 0) = 0;",
             "vnd_vista_general" => "SELECT COUNT(1) FROM dbo.vnd_Vendedor WITH (NOLOCK) WHERE ISNULL(Eliminado, 0) = 0;",
 
-            "ops_radar_stock" => @"SELECT COUNT(1)
+            "ops_radar_stock" => _filtrarSolo6AlmacenesMixtos
+                ? @"SELECT COUNT(1)
                 FROM dbo.inv_ProductoAlmacen p WITH (NOLOCK)
                 INNER JOIN dbo.prd_Producto pp WITH (NOLOCK) ON p.IDProducto = pp.ID
                 INNER JOIN dbo.inv_Almacen a WITH (NOLOCK) ON a.ID = p.IDAlmacen
                 INNER JOIN dbo.cat_Sucursal s WITH (NOLOCK) ON s.ID = a.IDSucursal
                 WHERE a.Nombre IN ('ALMACEN CENTRAL NORTE','ALMACEN CENTRAL CENTRO','ALMACEN CENTRAL ESTE','ALMACEN CENTRAL SUR','ALMACEN CENTRAL PRINCIPAL','ALMACEN CENTRAL HUAURA')
+                  AND ISNULL(pp.Eliminado, 0) = 0;"
+                : @"SELECT COUNT(1)
+                FROM dbo.inv_ProductoAlmacen p WITH (NOLOCK)
+                INNER JOIN dbo.prd_Producto pp WITH (NOLOCK) ON p.IDProducto = pp.ID
+                INNER JOIN dbo.inv_Almacen a WITH (NOLOCK) ON a.ID = p.IDAlmacen
+                INNER JOIN dbo.cat_Sucursal s WITH (NOLOCK) ON s.ID = a.IDSucursal
+                WHERE ISNULL(a.Estado, 1) = 1 AND ISNULL(a.Eliminado, 0) = 0 AND ISNULL(a.EsTransito, 0) = 0
                   AND ISNULL(pp.Eliminado, 0) = 0;",
 
             "ops_lista_precios" => @"SELECT COUNT(DISTINCT CONCAT(i.IDProducto, '_', p.IDUnidad, '_', LTRIM(RTRIM(ISNULL(ll.Nombre, '')))))
@@ -3093,7 +3151,7 @@ namespace IntegradorFlexForce.Services
         {
             var data = ObtenerLogsPorFecha(fecha);
             var sb = new System.Text.StringBuilder();
-            sb.AppendLine($"=== LOG DE EJECUCIÓN TRADDEUPDATE (BDForceGVD -> MongoDB) | FECHA: {data.FechaSeleccionada} ===");
+            sb.AppendLine($"=== LOG DE EJECUCIÓN TRADDEUPDATE ({_empresaCodigo} | {_forceDbName} -> MongoDB) | FECHA: {data.FechaSeleccionada} ===");
             sb.AppendLine("FechaHora\tRunId\tOrigen\tResultado\tPaso\tColeccionMongo\tForceLeidos\tMongoIns\tMongoMod\tDuracion(s)\tMensaje");
             foreach (var e in data.Entradas.AsEnumerable().Reverse())
             {

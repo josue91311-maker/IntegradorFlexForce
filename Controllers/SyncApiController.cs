@@ -1,6 +1,11 @@
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
 using IntegradorFlexForce.Models;
 using IntegradorFlexForce.Services;
 
@@ -18,6 +23,8 @@ namespace IntegradorFlexForce.Controllers
         private readonly SyncComprobantesEngine _syncComprobantesEngine;
         private readonly TraddeUpdateEngine _traddeUpdateEngine;
         private readonly SyncBackgroundWorker _backgroundWorker;
+        private readonly IConfiguration _configuration;
+        private readonly IHostEnvironment _env;
 
         public SyncApiController(
             SyncEngine syncEngine, 
@@ -27,7 +34,9 @@ namespace IntegradorFlexForce.Controllers
             SyncPedidosEngine syncPedidosEngine,
             SyncComprobantesEngine syncComprobantesEngine,
             TraddeUpdateEngine traddeUpdateEngine,
-            SyncBackgroundWorker backgroundWorker)
+            SyncBackgroundWorker backgroundWorker,
+            IConfiguration configuration,
+            IHostEnvironment env)
         {
             _syncEngine = syncEngine;
             _syncProductosEngine = syncProductosEngine;
@@ -37,6 +46,79 @@ namespace IntegradorFlexForce.Controllers
             _syncComprobantesEngine = syncComprobantesEngine;
             _traddeUpdateEngine = traddeUpdateEngine;
             _backgroundWorker = backgroundWorker;
+            _configuration = configuration;
+            _env = env;
+        }
+
+        [HttpGet("empresa-info")]
+        public IActionResult GetEmpresaInfo()
+        {
+            string csAntiguo = _configuration.GetConnectionString("ERPAntiguo") ?? "";
+            string csForce = _configuration.GetConnectionString("ForceGVD") ?? "";
+
+            string bdFuente = "";
+            string srvFuente = "";
+            string bdDestino = "";
+            string srvDestino = "";
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(csAntiguo))
+                {
+                    var bSrc = new SqlConnectionStringBuilder(csAntiguo);
+                    bdFuente = bSrc.InitialCatalog;
+                    srvFuente = bSrc.DataSource;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(csForce))
+                {
+                    var bDst = new SqlConnectionStringBuilder(csForce);
+                    bdDestino = bDst.InitialCatalog;
+                    srvDestino = bDst.DataSource;
+                }
+            }
+            catch { }
+
+            string codigo = _configuration["EmpresaProfile:Codigo"] ?? "MIXTOS";
+            string nombre = _configuration["EmpresaProfile:Nombre"] ?? "GVD Mixtos";
+            string subtitulo = _configuration["EmpresaProfile:Subtitulo"] ?? $"{bdFuente} ➔ {bdDestino}";
+            string colorPrimario = _configuration["EmpresaProfile:ColorPrimario"] ?? "#2563eb";
+            string dataDirectory = _configuration["EmpresaProfile:DataDirectory"] ?? $"instancias_data/{codigo}";
+
+            var snapTradde = _traddeUpdateEngine.ObtenerDashboardSnapshot();
+
+            var instancias = _configuration.GetSection("EmpresaProfile:Instancias")
+                .GetChildren()
+                .Select(s => new
+                {
+                    codigo = s["Codigo"] ?? "",
+                    nombre = s["Nombre"] ?? "",
+                    puerto = int.TryParse(s["Puerto"], out int p) ? p : 5050,
+                    color = s["Color"] ?? "#2563eb",
+                    resumenBd = s["ResumenBd"] ?? ""
+                })
+                .Where(x => !string.IsNullOrWhiteSpace(x.codigo))
+                .ToList();
+
+            return Ok(new
+            {
+                codigo,
+                nombre,
+                subtitulo,
+                colorPrimario,
+                ambiente = _env.EnvironmentName,
+                servidorFuente = srvFuente,
+                bdFuente,
+                servidorDestino = srvDestino,
+                bdDestino,
+                mongoDatabase = snapTradde.MongoDatabase,
+                dataDirectory,
+                instancias
+            });
         }
 
         [HttpGet("status")]

@@ -9,3 +9,6 @@ publish/
 
 # Logs & temp
 *.log
+instancias_data/
+logs_tradde/
+tradde_update_config.json*

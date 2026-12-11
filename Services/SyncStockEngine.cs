@@ -18,6 +18,7 @@ namespace IntegradorFlexForce.Services
     {
         private readonly string _connectionStringForce;
         private readonly string _connectionStringAntiguo;
+        private readonly string _sourceDbName;
         private readonly ILogger<SyncStockEngine> _logger;
         private static readonly SemaphoreSlim _syncLock = new(1, 1);
 
@@ -28,6 +29,10 @@ namespace IntegradorFlexForce.Services
         {
             _connectionStringForce = config.GetConnectionString("ForceGVD") ?? "";
             _connectionStringAntiguo = config.GetConnectionString("ERPAntiguo") ?? "";
+            var rawSrc = string.IsNullOrWhiteSpace(_connectionStringAntiguo)
+                ? "digalimenta41"
+                : new SqlConnectionStringBuilder(_connectionStringAntiguo).InitialCatalog;
+            _sourceDbName = string.IsNullOrWhiteSpace(rawSrc) ? "digalimenta41" : rawSrc.Trim().Replace("[", "").Replace("]", "");
             _logger = logger;
 
             _ = Task.Run(PrecargarUltimoEstadoAsync);
@@ -44,6 +49,7 @@ namespace IntegradorFlexForce.Services
                 await conn.OpenAsync();
 
                 const string sql = @"
+                    IF OBJECT_ID('dbo.sync_TransaccionLote', 'U') IS NOT NULL
                     SELECT TOP 1 FechaInicio, DuracionSegundos, TotalEscaneados, TotalNuevos, TotalModificados, TotalErrores, Estado
                     FROM dbo.sync_TransaccionLote WITH (NOLOCK)
                     WHERE Entidad = 'STOCK'
@@ -89,8 +95,13 @@ namespace IntegradorFlexForce.Services
                 if (!string.IsNullOrEmpty(path))
                 {
                     var sqlContent = await File.ReadAllTextAsync(path, ct);
+                    // Eliminar USE [...] para mantener siempre la BD destino configurada
+                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]+$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                     // Protección: nunca crear SPs con suplantación (evita error 15517 si el owner 'dbo' de la BD está huérfano)
                     sqlContent = Regex.Replace(sqlContent, @"WITH\s+EXECUTE\s+AS\s+OWNER", "", RegexOptions.IgnoreCase);
+                    // Calificar explícitamente la BD fuente en OPENQUERY(SVBD7524, ...) para no caer en el catálogo por defecto del login remoto
+                    sqlContent = Regex.Replace(sqlContent, @"\bFROM\s+ProductoAlmacen\b", $"FROM [{_sourceDbName}].dbo.ProductoAlmacen", RegexOptions.IgnoreCase);
+
                     var bloques = Regex.Split(sqlContent, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                     foreach (var bloque in bloques)
                     {
@@ -130,7 +141,7 @@ namespace IntegradorFlexForce.Services
                 await connForce.OpenAsync(ct);
 
                 // Consulta rápida local para obtener conteo de diferencias sin bloquear
-                const string sqlDiff = @"
+                string sqlDiff = $@"
                     SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
                     IF OBJECT_ID('tempdb..#StageStockPreview') IS NOT NULL DROP TABLE #StageStockPreview;
@@ -155,7 +166,7 @@ namespace IntegradorFlexForce.Services
                             pa.IDProducto, pa.IDAlmacen, pa.Capacidad, pa.StockFisico, pa.StockContable,
                             pa.StockPorEntregar, pa.StockPorRecibir, pa.TiempoDeEntrega, pa.FrecuenciaDeCompra,
                             pa.CantidadMinima, pa.StockMinimo, pa.Activo
-                        FROM ProductoAlmacen pa WITH (NOLOCK)
+                        FROM [{_sourceDbName}].dbo.ProductoAlmacen pa WITH (NOLOCK)
                     ') pa;
 
                     SELECT 
@@ -228,7 +239,7 @@ namespace IntegradorFlexForce.Services
                     DROP TABLE #StageStockPreview;
                 ";
 
-                const string sqlExec = @"
+                string sqlExec = @"
                     IF OBJECT_ID('dbo.usp_Sync_PreviewStock', 'P') IS NOT NULL
                         EXEC dbo.usp_Sync_PreviewStock @Top = 100;
                     ELSE

@@ -18,6 +18,8 @@ namespace IntegradorFlexForce.Services
     {
         private readonly string _connectionStringForce;
         private readonly string _connectionStringAntiguo;
+        private readonly string _sourceDbName;
+        private readonly string _forceDbName;
         private readonly ILogger<SyncEngine> _logger;
         private static readonly SemaphoreSlim _syncLock = new(1, 1);
         private static SyncStatusDto _currentStatus = new();
@@ -35,6 +37,13 @@ namespace IntegradorFlexForce.Services
                 ?? throw new InvalidOperationException("Falta ConnectionString ForceGVD");
             _connectionStringAntiguo = config.GetConnectionString("ERPAntiguo") 
                 ?? throw new InvalidOperationException("Falta ConnectionString ERPAntiguo");
+
+            var rawSrc = new SqlConnectionStringBuilder(_connectionStringAntiguo).InitialCatalog;
+            _sourceDbName = string.IsNullOrWhiteSpace(rawSrc) ? "digalimenta41" : rawSrc.Trim().Replace("[", "").Replace("]", "");
+
+            var rawDst = new SqlConnectionStringBuilder(_connectionStringForce).InitialCatalog;
+            _forceDbName = string.IsNullOrWhiteSpace(rawDst) ? "BDForceGVD" : rawDst.Trim().Replace("[", "").Replace("]", "");
+
             _logger = logger;
         }
 
@@ -50,8 +59,10 @@ namespace IntegradorFlexForce.Services
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
-                // 1. Actualizar automáticamente los Stored Procedures en BDForceGVD desde los archivos .sql locales
+                // 1. Crear tablas de control/logs (si es una BD nueva como BDForceVEGALLNESS) y actualizar SPs adaptados a la BD fuente activa
                 var scripts = new[] { 
+                    "02_Tabla_Control_Hashes_Sync.sql",
+                    "08_Tablas_Logs_Transacciones_Config.sql",
                     "03_SP_Upsert_Cliente_Force.sql", 
                     "07_SP_Vincular_Cliente_Ruta.sql", 
                     "09_SP_Upsert_Cliente_Credito_Catalogo.sql", 
@@ -73,6 +84,11 @@ namespace IntegradorFlexForce.Services
                     if (!string.IsNullOrEmpty(path))
                     {
                         var sqlContent = await File.ReadAllTextAsync(path, ct);
+                        // Eliminar cualquier sentencia USE [...] para no cambiar nunca de base de datos destino
+                        sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]+$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                        // Reemplazar referencias remotas de Linked Server (digalimenta41.dbo.) por la BD fuente configurada (ej. VegaAllnes)
+                        sqlContent = Regex.Replace(sqlContent, @"\[?digalimenta41\]?\.dbo\.", $"[{_sourceDbName}].dbo.", RegexOptions.IgnoreCase);
+
                         var bloques = Regex.Split(sqlContent, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                         foreach (var bloque in bloques)
                         {
@@ -85,20 +101,8 @@ namespace IntegradorFlexForce.Services
                     }
                 }
 
-                // 2. Corregir conteo histórico del Lote masivo (#6) y limpiar colisiones de direcciones compartidas en dir_EntidadDireccion
+                // 2. Saneamiento general y parches específicos (aislados solo para BDForceGVD cuando aplica a datos propios de Mixtos)
                 const string sqlFixLote = @"
-                    IF OBJECT_ID('dbo.int_SyncTransacciones', 'U') IS NOT NULL
-                    BEGIN
-                        UPDATE dbo.int_SyncTransacciones
-                        SET TotalEscaneados = 369536 + 331019,
-                            TotalNuevos = 207513,
-                            TotalModificados = 27617
-                        WHERE Entidad = 'MODULO_CLIENTES_COMPLETO'
-                          AND TotalNuevos = 13
-                          AND TotalModificados = 14
-                          AND DuracionSegundos > 5000;
-                    END;
-
                     -- Desvincular en dir_EntidadDireccion los clientes sin dirección cuyo IDExtra de cliente
                     -- colisionó con el IDExtra de la dirección física perteneciente a otro cliente real
                     UPDATE edFalso
@@ -118,70 +122,85 @@ namespace IntegradorFlexForce.Services
                             AND ISNULL(cliReal.IDExtra, -1) <> dd.IDExtra
                       );
 
-                    -- Garantizar que en zonas con múltiples vendedores en un mismo día (ej. 02MDM004A Día 6 con 02VRP04 y 02VRP06)
-                    -- ambas rutas permanezcan activas en rut_RutaZonaDia sin pisarse entre sí
-                    DECLARE @IDVend04 int, @IDRuta046 int;
-                    SELECT TOP 1 @IDVend04 = ID FROM dbo.vnd_Vendedor WHERE LTRIM(RTRIM(Codigo)) = '02VRP04';
-                    IF @IDVend04 IS NULL
+                    IF DB_NAME() = 'BDForceGVD'
                     BEGIN
-                        INSERT INTO dbo.vnd_Vendedor (Codigo, NombreCompleto, DocumentoIdentidad, Estado, FechaCreacion, FechaModificacion, Eliminado)
-                        VALUES ('02VRP04', 'VENDEDOR 02VRP04', '02VRP04', 1, GETDATE(), GETDATE(), 0);
-                        SET @IDVend04 = SCOPE_IDENTITY();
-                    END
-                    ELSE
-                    BEGIN
-                        UPDATE dbo.vnd_Vendedor SET Estado = 1, Eliminado = 0 WHERE ID = @IDVend04 AND (Estado = 0 OR Eliminado = 1);
-                    END
-
-                    SELECT TOP 1 @IDRuta046 = ID FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) IN ('02VRP046', '02VRP046-02VRP04') AND IDVendedor = @IDVend04;
-                    IF @IDRuta046 IS NULL
-                    BEGIN
-                        IF NOT EXISTS (SELECT 1 FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) = '02VRP046')
+                        IF OBJECT_ID('dbo.int_SyncTransacciones', 'U') IS NOT NULL
                         BEGIN
-                            INSERT INTO dbo.rut_Ruta (Codigo, Nombre, IDVendedor, Estado, FechaCreacion, FechaModificacion, Eliminado)
-                            VALUES ('02VRP046', 'RUTA 02VRP046', @IDVend04, 1, GETDATE(), GETDATE(), 0);
-                            SET @IDRuta046 = SCOPE_IDENTITY();
+                            UPDATE dbo.int_SyncTransacciones
+                            SET TotalEscaneados = 369536 + 331019,
+                                TotalNuevos = 207513,
+                                TotalModificados = 27617
+                            WHERE Entidad = 'MODULO_CLIENTES_COMPLETO'
+                              AND TotalNuevos = 13
+                              AND TotalModificados = 14
+                              AND DuracionSegundos > 5000;
+                        END;
+
+                        -- Garantizar que en zonas con múltiples vendedores en un mismo día (ej. 02MDM004A Día 6 con 02VRP04 y 02VRP06)
+                        -- ambas rutas permanezcan activas en rut_RutaZonaDia sin pisarse entre sí (específico de Mixtos)
+                        DECLARE @IDVend04 int, @IDRuta046 int;
+                        SELECT TOP 1 @IDVend04 = ID FROM dbo.vnd_Vendedor WHERE LTRIM(RTRIM(Codigo)) = '02VRP04';
+                        IF @IDVend04 IS NULL
+                        BEGIN
+                            INSERT INTO dbo.vnd_Vendedor (Codigo, NombreCompleto, DocumentoIdentidad, Estado, FechaCreacion, FechaModificacion, Eliminado)
+                            VALUES ('02VRP04', 'VENDEDOR 02VRP04', '02VRP04', 1, GETDATE(), GETDATE(), 0);
+                            SET @IDVend04 = SCOPE_IDENTITY();
                         END
                         ELSE
                         BEGIN
-                            SELECT TOP 1 @IDRuta046 = ID FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) = '02VRP046-02VRP04';
-                            IF @IDRuta046 IS NULL
+                            UPDATE dbo.vnd_Vendedor SET Estado = 1, Eliminado = 0 WHERE ID = @IDVend04 AND (Estado = 0 OR Eliminado = 1);
+                        END
+
+                        SELECT TOP 1 @IDRuta046 = ID FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) IN ('02VRP046', '02VRP046-02VRP04') AND IDVendedor = @IDVend04;
+                        IF @IDRuta046 IS NULL
+                        BEGIN
+                            IF NOT EXISTS (SELECT 1 FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) = '02VRP046')
                             BEGIN
                                 INSERT INTO dbo.rut_Ruta (Codigo, Nombre, IDVendedor, Estado, FechaCreacion, FechaModificacion, Eliminado)
-                                VALUES ('02VRP046-02VRP04', 'RUTA 02VRP046-02VRP04', @IDVend04, 1, GETDATE(), GETDATE(), 0);
+                                VALUES ('02VRP046', 'RUTA 02VRP046', @IDVend04, 1, GETDATE(), GETDATE(), 0);
                                 SET @IDRuta046 = SCOPE_IDENTITY();
                             END
                             ELSE
                             BEGIN
-                                UPDATE dbo.rut_Ruta SET IDVendedor = @IDVend04, Estado = 1, Eliminado = 0 WHERE ID = @IDRuta046;
+                                SELECT TOP 1 @IDRuta046 = ID FROM dbo.rut_Ruta WHERE LTRIM(RTRIM(Codigo)) = '02VRP046-02VRP04';
+                                IF @IDRuta046 IS NULL
+                                BEGIN
+                                    INSERT INTO dbo.rut_Ruta (Codigo, Nombre, IDVendedor, Estado, FechaCreacion, FechaModificacion, Eliminado)
+                                    VALUES ('02VRP046-02VRP04', 'RUTA 02VRP046-02VRP04', @IDVend04, 1, GETDATE(), GETDATE(), 0);
+                                    SET @IDRuta046 = SCOPE_IDENTITY();
+                                END
+                                ELSE
+                                BEGIN
+                                    UPDATE dbo.rut_Ruta SET IDVendedor = @IDVend04, Estado = 1, Eliminado = 0 WHERE ID = @IDRuta046;
+                                END
                             END
                         END
-                    END
-                    ELSE
-                    BEGIN
-                        UPDATE dbo.rut_Ruta SET Estado = 1, Eliminado = 0 WHERE ID = @IDRuta046 AND (Estado = 0 OR Eliminado = 1);
-                    END
+                        ELSE
+                        BEGIN
+                            UPDATE dbo.rut_Ruta SET Estado = 1, Eliminado = 0 WHERE ID = @IDRuta046 AND (Estado = 0 OR Eliminado = 1);
+                        END
 
-                    IF @IDRuta046 IS NOT NULL
-                    BEGIN
-                        UPDATE rzd
-                        SET rzd.Estado = 1, rzd.FechaModificacion = GETDATE()
-                        FROM dbo.rut_RutaZonaDia rzd
-                        INNER JOIN dbo.cat_Zona z ON z.ID = rzd.IDZona
-                        WHERE (LTRIM(RTRIM(z.Codigo)) = '02MDM004A' OR z.Codigo LIKE '02MDM004A-%')
-                          AND rzd.IDRuta = @IDRuta046
-                          AND rzd.IDDia = 6
-                          AND rzd.Estado = 0;
+                        IF @IDRuta046 IS NOT NULL
+                        BEGIN
+                            UPDATE rzd
+                            SET rzd.Estado = 1, rzd.FechaModificacion = GETDATE()
+                            FROM dbo.rut_RutaZonaDia rzd
+                            INNER JOIN dbo.cat_Zona z ON z.ID = rzd.IDZona
+                            WHERE (LTRIM(RTRIM(z.Codigo)) = '02MDM004A' OR z.Codigo LIKE '02MDM004A-%')
+                              AND rzd.IDRuta = @IDRuta046
+                              AND rzd.IDDia = 6
+                              AND rzd.Estado = 0;
 
-                        INSERT INTO dbo.rut_RutaZonaDia (IDZona, IDRuta, IDDia, OrdenVisita, Estado, FechaCreacion, FechaModificacion)
-                        SELECT z.ID, @IDRuta046, 6, 1, 1, GETDATE(), GETDATE()
-                        FROM dbo.cat_Zona z
-                        WHERE (LTRIM(RTRIM(z.Codigo)) = '02MDM004A' OR z.Codigo LIKE '02MDM004A-%')
-                          AND z.Estado = 1
-                          AND NOT EXISTS (
-                              SELECT 1 FROM dbo.rut_RutaZonaDia rzd
-                              WHERE rzd.IDZona = z.ID AND rzd.IDRuta = @IDRuta046 AND rzd.IDDia = 6
-                          );
+                            INSERT INTO dbo.rut_RutaZonaDia (IDZona, IDRuta, IDDia, OrdenVisita, Estado, FechaCreacion, FechaModificacion)
+                            SELECT z.ID, @IDRuta046, 6, 1, 1, GETDATE(), GETDATE()
+                            FROM dbo.cat_Zona z
+                            WHERE (LTRIM(RTRIM(z.Codigo)) = '02MDM004A' OR z.Codigo LIKE '02MDM004A-%')
+                              AND z.Estado = 1
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM dbo.rut_RutaZonaDia rzd
+                                  WHERE rzd.IDZona = z.ID AND rzd.IDRuta = @IDRuta046 AND rzd.IDDia = 6
+                              );
+                        END;
                     END;
 
                     -- Alinear retroactivamente per_Persona para proveedores existentes de prd_Proveedor que falten
@@ -216,7 +235,7 @@ namespace IntegradorFlexForce.Services
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "No se pudo auto-actualizar los procedimientos almacenados en BDForceGVD");
+                _logger.LogWarning(ex, "No se pudo auto-actualizar tablas/procedimientos almacenados en {ForceDb}", _forceDbName);
             }
         }
 
@@ -2601,6 +2620,7 @@ namespace IntegradorFlexForce.Services
 
         public async Task<SyncConfigDto> CargarConfiguracionAsync(CancellationToken ct = default)
         {
+            await AsegurarEsquemaBDForceAsync(ct);
             var config = new SyncConfigDto();
             try
             {
