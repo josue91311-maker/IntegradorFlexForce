@@ -3,7 +3,16 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using IntegradorFlexForce.Services;
 
-var builder = WebApplication.CreateBuilder(args);
+var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+{
+    Args = args,
+    ContentRootPath = Directory.Exists(Path.Combine(AppContext.BaseDirectory, "wwwroot"))
+        ? AppContext.BaseDirectory
+        : Directory.GetCurrentDirectory()
+});
+
+// Soporte nativo tanto para consola (.bat) como para Servicio de Windows (evita Error 1053 y System32)
+builder.Host.UseWindowsService();
 
 // Servicios del Framework y API
 builder.Services.AddControllers();
