@@ -160,30 +160,6 @@ namespace IntegradorFlexForce.Services
                 using var cmdSanitizar = new SqlCommand(sqlSanitizarDocs, conn) { CommandTimeout = 60 };
                 await cmdSanitizar.ExecuteNonQueryAsync(ct);
 
-                // Asegurar SP de Vendedores desde la fuente única 11_SP_Upsert_Vendedor_Force.sql (con resolución dinámica de cat_TipoDocIdentidad)
-                string[] possiblePaths = new[]
-                {
-                    Path.Combine(Directory.GetCurrentDirectory(), "11_SP_Upsert_Vendedor_Force.sql"),
-                    Path.Combine(AppContext.BaseDirectory, "11_SP_Upsert_Vendedor_Force.sql"),
-                    Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "11_SP_Upsert_Vendedor_Force.sql"),
-                    @"C:\Users\iraula.j\Desktop\ProyectoInterfaz\IntegradorFlexForce\11_SP_Upsert_Vendedor_Force.sql"
-                };
-                string? spVendPath = possiblePaths.FirstOrDefault(File.Exists);
-                if (!string.IsNullOrEmpty(spVendPath))
-                {
-                    var sqlContent = await File.ReadAllTextAsync(spVendPath, ct);
-                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]*", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                    var bloques = Regex.Split(sqlContent, @"^\s*GO\s*\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                    foreach (var bloque in bloques)
-                    {
-                        var b = bloque.Trim();
-                        if (string.IsNullOrWhiteSpace(b) || b.StartsWith("USE ", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        using var cmdSpVend = new SqlCommand(b, conn) { CommandTimeout = 60 };
-                        await cmdSpVend.ExecuteNonQueryAsync(ct);
-                    }
-                }
-
                 await CargarUltimoEstadoDesdeBDAsync(conn, ct);
 
                 _esquemaVerificado = true;
