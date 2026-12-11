@@ -245,7 +245,7 @@ namespace IntegradorFlexForce.Controllers
             }
             if (mod == "productos" || mod == "todos")
             {
-                if (_productosEngine.SolicitarDetencion())
+                if (_syncProductosEngine.SolicitarDetencion())
                 {
                     detenido = true;
                     modulosDetenidos.Add("Productos");
@@ -253,7 +253,7 @@ namespace IntegradorFlexForce.Controllers
             }
             if (mod == "vendedores" || mod == "todos")
             {
-                if (_vendedoresEngine.SolicitarDetencion())
+                if (_syncVendedoresEngine.SolicitarDetencion())
                 {
                     detenido = true;
                     modulosDetenidos.Add("Vendedores");
@@ -261,7 +261,7 @@ namespace IntegradorFlexForce.Controllers
             }
             if (mod == "stock" || mod == "todos")
             {
-                if (_stockEngine.SolicitarDetencion())
+                if (_syncStockEngine.SolicitarDetencion())
                 {
                     detenido = true;
                     modulosDetenidos.Add("Stock");
