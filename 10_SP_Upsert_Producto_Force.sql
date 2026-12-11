@@ -345,12 +345,17 @@ BEGIN
         BEGIN
             DECLARE @PorcentajeImpuesto decimal(18,2) = CASE WHEN @EsInafecto = 1 THEN 0.00 ELSE 18.00 END;
             DECLARE @Inafecto bit = ISNULL(@EsInafecto, 0);
-            DECLARE @IDImpuestoRef int = 1;
+            DECLARE @IDImpuestoRef int = NULL;
 
-            IF OBJECT_ID('dbo.Impuesto', 'U') IS NOT NULL
+            IF OBJECT_ID('dbo.cja_Impuesto', 'U') IS NOT NULL
             BEGIN
-                SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto WHERE ID = 1;
-                IF @IDImpuestoRef IS NULL SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto ORDER BY ID;
+                SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.cja_Impuesto WITH (NOLOCK) WHERE ID = 1;
+                IF @IDImpuestoRef IS NULL SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.cja_Impuesto WITH (NOLOCK) ORDER BY ID;
+            END
+            ELSE IF OBJECT_ID('dbo.Impuesto', 'U') IS NOT NULL
+            BEGIN
+                SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto WITH (NOLOCK) WHERE ID = 1;
+                IF @IDImpuestoRef IS NULL SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto WITH (NOLOCK) ORDER BY ID;
             END
 
             IF @IDImpuestoRef IS NOT NULL
