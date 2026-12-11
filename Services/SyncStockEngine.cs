@@ -364,12 +364,11 @@ namespace IntegradorFlexForce.Services
         }
 
         // =========================================================================
-        // 1. ESCANEAR Y COMPARAR DIFERENCIAS DE STOCK (SOLO LECTURA EN ORIGEN)
+        // 1. ESCANEAR Y COMPARAR DIFERENCIAS DE STOCK (100% SOLO LECTURA)
         // =========================================================================
         public async Task<SyncPreviewDto> AnalizarCambiosPendientesAsync(CancellationToken ct = default)
         {
             await AsegurarEsquemaBDForceAsync(ct);
-            await SincronizarAlmacenesSecundariosAsync(ct);
             var sw = Stopwatch.StartNew();
             var preview = new SyncPreviewDto { FechaAnalisis = DateTime.Now };
 

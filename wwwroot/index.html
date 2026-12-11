@@ -7508,13 +7508,14 @@ async function ejecutarSincronizacion(modo) {
                     `Última sincronización: ${fechaPeruStr} | Duración: ${duracionHms}`;
             }
 
+            const tieneErroresCli = !s.isRunning && ((s.ultimoLoteErrores > 0) || ['ERROR', 'ERROR_CRITICO', 'CON_ERRORES', 'FALLIDO'].includes(s.estadoActual));
             const pct = s.porcentaje || 0;
-            document.getElementById('barraProgreso').style.width = (s.isRunning ? Math.max(pct, 4) : (s.estadoActual === 'COMPLETADO' ? 100 : 0)) + '%';
+            document.getElementById('barraProgreso').style.width = (s.isRunning ? Math.max(pct, 4) : ((s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES') ? 100 : 0)) + '%';
             document.getElementById('lblProgresoTexto').textContent = `${(s.progresoActual || 0).toLocaleString()} / ${(s.progresoTotal || 0).toLocaleString()} (${pct}%)`;
 
             const badge = document.getElementById('badgeEstado');
-            badge.className = 'status-pill ' + (s.isRunning ? 'running' : (s.estadoActual === 'ERROR_CRITICO' ? 'error' : 'completed'));
-            badge.innerHTML = `<span class="dot"></span>${s.estadoActual}`;
+            badge.className = 'status-pill ' + (s.isRunning ? 'running' : (tieneErroresCli ? 'error' : 'completed'));
+            badge.innerHTML = `<span class="dot"></span>${tieneErroresCli ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual}`;
 
             document.getElementById('btnSyncClientes').disabled = s.isRunning;
             document.getElementById('btnSyncZonas').disabled = s.isRunning;
@@ -7526,11 +7527,15 @@ async function ejecutarSincronizacion(modo) {
             statusCliCache = s;
             actualizarResumenGlobalDashboard();
 
-            if (syncCliEstabaCorriendo && !s.isRunning && s.estadoActual === 'COMPLETADO') {
+            if (syncCliEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresCli)) {
                 syncCliEstabaCorriendo = false;
                 cargarLotes();
                 cargarLogs();
-                mostrarToast('Sincronización de Clientes finalizada exitosamente.', 'success');
+                if (tieneErroresCli) {
+                    mostrarToast(`Sincronización finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise «Ver Detalles y Errores de Auditoría».`, 'error');
+                } else {
+                    mostrarToast('Sincronización de Clientes finalizada exitosamente.', 'success');
+                }
                 if (moduloAuditoriaActivo === 'clientes' && document.getElementById('modalAuditoriaEjecucion')?.style.display === 'flex') {
                     recargarAuditoriaModal();
                 }
@@ -9046,13 +9051,14 @@ async function ejecutarSincronizacion(modo) {
                     `Última sincronización: ${fechaPeruStr} | Duración: ${duracionHms}`;
             }
 
+            const tieneErroresProd = !s.isRunning && ((s.ultimoLoteErrores > 0) || ['ERROR', 'ERROR_CRITICO', 'CON_ERRORES', 'FALLIDO'].includes(s.estadoActual));
             const pct = s.porcentaje || 0;
-            document.getElementById('barraProgresoProd').style.width = (s.isRunning ? Math.max(pct, 4) : (s.estadoActual === 'COMPLETADO' ? 100 : 0)) + '%';
+            document.getElementById('barraProgresoProd').style.width = (s.isRunning ? Math.max(pct, 4) : ((s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES') ? 100 : 0)) + '%';
             document.getElementById('lblProgresoTextoProd').textContent = `${(s.progresoActual || 0).toLocaleString()} / ${(s.progresoTotal || 0).toLocaleString()} (${pct}%)`;
 
             const badge = document.getElementById('badgeEstadoProd');
-            badge.className = 'status-pill ' + (s.isRunning ? 'running' : 'completed');
-            badge.innerHTML = `<span class="dot"></span>${s.estadoActual}`;
+            badge.className = 'status-pill ' + (s.isRunning ? 'running' : (tieneErroresProd ? 'error' : 'completed'));
+            badge.innerHTML = `<span class="dot"></span>${tieneErroresProd ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual}`;
 
             statusProdCache = s;
             actualizarResumenGlobalDashboard();
@@ -9080,11 +9086,15 @@ async function ejecutarSincronizacion(modo) {
                 }
             }
 
-            if (syncProdEstabaCorriendo && !s.isRunning && s.estadoActual === 'COMPLETADO') {
+            if (syncProdEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresProd)) {
                 syncProdEstabaCorriendo = false;
                 cargarLotes();
                 cargarLogs();
-                mostrarToast('Sincronización de Productos finalizada exitosamente.', 'success');
+                if (tieneErroresProd) {
+                    mostrarToast(`Sincronización de Productos finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise Auditoría.`, 'error');
+                } else {
+                    mostrarToast('Sincronización de Productos finalizada exitosamente.', 'success');
+                }
                 if (moduloAuditoriaActivo === 'productos' && document.getElementById('modalAuditoriaEjecucion')?.style.display === 'flex') {
                     recargarAuditoriaModal();
                 }
