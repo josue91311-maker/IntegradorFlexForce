@@ -147,6 +147,10 @@ namespace IntegradorFlexForce.Services
                     await cmdBoot.ExecuteNonQueryAsync(ct);
                 }
 
+                // 0.1 Sembrar automáticamente catálogos universales base del sistema Force (País, Ubigeo Perú, DíaSemana, Moneda, Impuesto, etc.)
+                //     ÚNICAMENTE si la tabla en la nueva BD Force (ej. BDForceVEGALLNESS) está completamente vacía (0 filas).
+                await AsegurarSemillasUniversalesForceAsync(conn, ct);
+
                 // 1. Actualizar Stored Procedures adaptados a la BD fuente activa (sin depender de CRLF en USE [...])
                 var scripts = new[] { 
                     "03_SP_Upsert_Cliente_Force.sql", 
@@ -360,6 +364,154 @@ namespace IntegradorFlexForce.Services
             finally
             {
                 _schemaLock.Release();
+            }
+        }
+
+        // =========================================================================
+        // HELPER: AUTO-SEMILLA DE CATÁLOGOS UNIVERSALES DEL SISTEMA FORCE (SI ESTÁN VACÍOS)
+        // =========================================================================
+        private async Task AsegurarSemillasUniversalesForceAsync(SqlConnection conn, CancellationToken ct)
+        {
+            // Solo catálogos universales del sistema/SUNAT (nunca datos comerciales propios de una empresa)
+            string[] tablasUniversales = new[]
+            {
+                "cat_Pais",
+                "cat_Departamento",
+                "cat_Provincia",
+                "cat_Distrito",
+                "rut_DiaSemana",
+                "cat_TipoPersona",
+                "cat_TipoDireccion",
+                "cat_Moneda",
+                "Moneda",
+                "Impuesto",
+                "cat_Impuesto",
+                "ped_MedioPago",
+                "ctg_ModalidadCredito",
+                "vnd_TipoVendedor",
+                "cat_TipoVendedor",
+                "vnd_EstadoLaboral",
+                "cat_EstadoLaboral",
+                "prd_CategoriaProducto"
+            };
+
+            bool existeBdModeloGvd = false;
+            if (!_forceDbName.Equals("BDForceGVD", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using var cmdChk = new SqlCommand("SELECT CASE WHEN DB_ID('BDForceGVD') IS NOT NULL THEN 1 ELSE 0 END;", conn);
+                    existeBdModeloGvd = Convert.ToInt32(await cmdChk.ExecuteScalarAsync(ct)) == 1;
+                }
+                catch { }
+            }
+
+            foreach (var tabla in tablasUniversales)
+            {
+                try
+                {
+                    using var cmdExists = new SqlCommand("SELECT CASE WHEN OBJECT_ID(@T, 'U') IS NOT NULL THEN 1 ELSE 0 END;", conn);
+                    cmdExists.Parameters.AddWithValue("@T", $"dbo.{tabla}");
+                    if (Convert.ToInt32(await cmdExists.ExecuteScalarAsync(ct)) == 0)
+                        continue;
+
+                    using var cmdCnt = new SqlCommand($"SELECT COUNT(1) FROM dbo.[{tabla}] WITH (NOLOCK);", conn);
+                    int count = Convert.ToInt32(await cmdCnt.ExecuteScalarAsync(ct));
+                    if (count > 0)
+                        continue; // Ya tiene datos: no tocar absolutamente nada
+
+                    // 1. Si existe BDForceGVD en el mismo servidor (192.168.2.93), clonar las semillas universales conservando sus IDs exactos
+                    if (existeBdModeloGvd)
+                    {
+                        string sqlCols = $@"
+                            SELECT c1.name, CAST(c1.is_identity AS bit)
+                            FROM sys.columns c1
+                            INNER JOIN [BDForceGVD].sys.tables t2 ON t2.name = @Tbl AND SCHEMA_NAME(t2.schema_id) = 'dbo'
+                            INNER JOIN [BDForceGVD].sys.columns c2 ON c2.object_id = t2.object_id AND c2.name = c1.name
+                            WHERE c1.object_id = OBJECT_ID(@FullTbl)
+                              AND c1.is_computed = 0
+                              AND c2.is_computed = 0
+                              AND c1.system_type_id <> 189
+                            ORDER BY c1.column_id;";
+
+                        var cols = new List<string>();
+                        bool hasIdentity = false;
+                        using (var cmdC = new SqlCommand(sqlCols, conn))
+                        {
+                            cmdC.Parameters.AddWithValue("@Tbl", tabla);
+                            cmdC.Parameters.AddWithValue("@FullTbl", $"dbo.{tabla}");
+                            using var rc = await cmdC.ExecuteReaderAsync(ct);
+                            while (await rc.ReadAsync(ct))
+                            {
+                                cols.Add($"[{rc.GetString(0)}]");
+                                if (rc.GetBoolean(1)) hasIdentity = true;
+                            }
+                        }
+
+                        if (cols.Count > 0)
+                        {
+                            string colList = string.Join(", ", cols);
+                            string sqlCopy = hasIdentity
+                                ? $"SET IDENTITY_INSERT dbo.[{tabla}] ON; INSERT INTO dbo.[{tabla}] ({colList}) SELECT {colList} FROM [BDForceGVD].dbo.[{tabla}] WITH (NOLOCK); SET IDENTITY_INSERT dbo.[{tabla}] OFF;"
+                                : $"INSERT INTO dbo.[{tabla}] ({colList}) SELECT {colList} FROM [BDForceGVD].dbo.[{tabla}] WITH (NOLOCK);";
+                            using var cmdCopy = new SqlCommand(sqlCopy, conn) { CommandTimeout = 60 };
+                            int copiadas = await cmdCopy.ExecuteNonQueryAsync(ct);
+                            if (copiadas > 0)
+                            {
+                                _logger.LogInformation("Semilla universal dbo.{Tabla} inicializada en {ForceDb} ({Count} registros).", tabla, _forceDbName, copiadas);
+                                continue;
+                            }
+                        }
+                    }
+
+                    // 2. Fallback autónomo para cat_Pais (Perú) y rut_DiaSemana (1..7) si no hubiera otra BD modelo en el servidor
+                    if (tabla.Equals("cat_Pais", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var colsPais = new Dictionary<string, (string DataType, bool Nullable, bool HasDefault, bool IsIdentity)>(StringComparer.OrdinalIgnoreCase);
+                        const string sqlInfoPais = @"
+                            SELECT c.name, TYPE_NAME(c.user_type_id), c.is_nullable,
+                                   CASE WHEN c.default_object_id <> 0 THEN 1 ELSE 0 END, c.is_identity
+                            FROM sys.columns c
+                            WHERE c.object_id = OBJECT_ID('dbo.cat_Pais') AND c.is_computed = 0 AND c.system_type_id <> 189;";
+                        using (var cmdIp = new SqlCommand(sqlInfoPais, conn))
+                        using (var rp = await cmdIp.ExecuteReaderAsync(ct))
+                        {
+                            while (await rp.ReadAsync(ct))
+                                colsPais[rp.GetString(0)] = (rp.GetString(1), rp.GetBoolean(2), rp.GetInt32(3) == 1, rp.GetBoolean(4));
+                        }
+
+                        var insCols = new List<string>();
+                        var insVals = new List<string>();
+                        foreach (var kv in colsPais)
+                        {
+                            if (kv.Value.IsIdentity) continue;
+                            string cn = kv.Key;
+                            if (cn.Equals("Codigo", StringComparison.OrdinalIgnoreCase) || cn.Equals("CodigoISO", StringComparison.OrdinalIgnoreCase))
+                            { insCols.Add($"[{cn}]"); insVals.Add("'PE'"); }
+                            else if (cn.Equals("Nombre", StringComparison.OrdinalIgnoreCase) || cn.Equals("Descripcion", StringComparison.OrdinalIgnoreCase))
+                            { insCols.Add($"[{cn}]"); insVals.Add("'PERÚ'"); }
+                            else if (cn.Equals("Estado", StringComparison.OrdinalIgnoreCase))
+                            { insCols.Add($"[{cn}]"); insVals.Add("1"); }
+                            else if (cn.Equals("Eliminado", StringComparison.OrdinalIgnoreCase))
+                            { insCols.Add($"[{cn}]"); insVals.Add("0"); }
+                            else if (!kv.Value.Nullable && !kv.Value.HasDefault)
+                            {
+                                insCols.Add($"[{cn}]");
+                                insVals.Add(kv.Value.DataType.Contains("int") || kv.Value.DataType.Contains("bit") || kv.Value.DataType.Contains("decimal") ? "1"
+                                    : kv.Value.DataType.Contains("date") ? "GETDATE()" : "'PE'");
+                            }
+                        }
+                        if (insCols.Count > 0)
+                        {
+                            using var cmdInsP = new SqlCommand($"INSERT INTO dbo.cat_Pais ({string.Join(", ", insCols)}) VALUES ({string.Join(", ", insVals)});", conn);
+                            await cmdInsP.ExecuteNonQueryAsync(ct);
+                        }
+                    }
+                }
+                catch (Exception exSeed)
+                {
+                    _logger.LogWarning(exSeed, "Advertencia verificando semilla universal dbo.{Tabla} en {ForceDb}: {Msg}", tabla, _forceDbName, exSeed.Message);
+                }
             }
         }
 

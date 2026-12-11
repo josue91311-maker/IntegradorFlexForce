@@ -436,8 +436,11 @@ BEGIN
         FROM dir_Direccion 
         WHERE IDExtra = @ID_Direccion_Origen;
 
-        -- Resolver IDs Geográficos
-        DECLARE @IDDpto int, @IDProv int, @IDDist int;
+        -- Resolver IDs Geográficos (País y Ubigeo dinámicos)
+        DECLARE @IDPais int, @IDDpto int, @IDProv int, @IDDist int;
+        SELECT TOP 1 @IDPais = ID FROM cat_Pais WHERE ID = 1;
+        IF @IDPais IS NULL SELECT TOP 1 @IDPais = ID FROM cat_Pais ORDER BY ID ASC;
+
         SELECT TOP 1 @IDDpto = ID FROM cat_Departamento WHERE Codigo = @CodigoDepartamento;
         SELECT TOP 1 @IDProv = ID FROM cat_Provincia WHERE Codigo = @CodigoProvincia AND IDDepartamento = @IDDpto;
         SELECT TOP 1 @IDDist = ID FROM cat_Distrito WHERE Codigo = @CodigoDistrito AND IDProvincia = @IDProv;
@@ -452,7 +455,7 @@ BEGIN
             )
             VALUES (
                 @IDTipoDireccion, @Direccion, @Referencia, @Ubigeo,
-                1, @IDDpto, @IDProv, @IDDist,
+                @IDPais, @IDDpto, @IDProv, @IDDist,
                 @Latitud, @Longitud, @EstadoDireccion, GETDATE(), GETDATE(),
                 0, @ID_Direccion_Origen
             );

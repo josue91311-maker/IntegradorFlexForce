@@ -77,8 +77,10 @@ BEGIN
         -- Si el cliente existe pero aún no tenía ninguna dirección creada en Force, crearla
         IF @IDDireccion IS NULL AND @IDCliente IS NOT NULL
         BEGIN
-            DECLARE @IDTipoDirDefault int;
-            SELECT TOP 1 @IDTipoDirDefault = ID FROM cat_TipoDireccion WHERE Estado = 1;
+            DECLARE @IDTipoDirDefault int, @IDPaisDefault int;
+            SELECT TOP 1 @IDTipoDirDefault = ID FROM cat_TipoDireccion WHERE Estado = 1 ORDER BY ID ASC;
+            SELECT TOP 1 @IDPaisDefault = ID FROM cat_Pais WHERE ID = 1;
+            IF @IDPaisDefault IS NULL SELECT TOP 1 @IDPaisDefault = ID FROM cat_Pais ORDER BY ID ASC;
 
             INSERT INTO dir_Direccion (
                 IDTipoDireccion, Direccion, Referencia, Ubigeo,
@@ -86,7 +88,7 @@ BEGIN
             )
             VALUES (
                 ISNULL(@IDTipoDirDefault, 1), 'DIRECCION PRINCIPAL RUTA', '', '150101',
-                1, 1, GETDATE(), GETDATE(), 0, @ID_Direccion_Origen
+                @IDPaisDefault, 1, GETDATE(), GETDATE(), 0, @ID_Direccion_Origen
             );
             SET @IDDireccion = SCOPE_IDENTITY();
         END
