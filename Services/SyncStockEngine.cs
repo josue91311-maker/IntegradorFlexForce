@@ -21,6 +21,8 @@ namespace IntegradorFlexForce.Services
         private readonly string _sourceDbName;
         private readonly ILogger<SyncStockEngine> _logger;
         private static readonly SemaphoreSlim _syncLock = new(1, 1);
+        private static CancellationTokenSource? _activeCts;
+        private static readonly object _ctsLock = new();
 
         private readonly SyncStatusDto _currentStatus = new();
         private SyncPreviewDto? _lastPreview;
@@ -40,6 +42,63 @@ namespace IntegradorFlexForce.Services
 
         public SyncStatusDto GetCurrentStatus() => _currentStatus;
         public SyncPreviewDto? GetLastPreview() => _lastPreview;
+
+        private static CancellationTokenSource CrearLinkedCts(CancellationToken externalCt)
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+            lock (_ctsLock)
+            {
+                _activeCts?.Dispose();
+                _activeCts = linked;
+            }
+            return linked;
+        }
+
+        private static void LiberarLinkedCts(CancellationTokenSource linked)
+        {
+            lock (_ctsLock)
+            {
+                if (ReferenceEquals(_activeCts, linked))
+                {
+                    _activeCts = null;
+                }
+            }
+            linked.Dispose();
+        }
+
+        public bool SolicitarDetencion()
+        {
+            lock (_ctsLock)
+            {
+                if (_activeCts == null || _activeCts.IsCancellationRequested)
+                    return false;
+                _activeCts.Cancel();
+                _currentStatus.FaseDetalle = "Deteniendo proceso de Stock por solicitud del usuario...";
+                return true;
+            }
+        }
+
+        private async Task RegistrarLogStockAsync(Guid loteId, string nivel, string mensaje, string? detalle)
+        {
+            try
+            {
+                using var conn = new SqlConnection(_connectionStringForce);
+                await conn.OpenAsync(CancellationToken.None);
+                const string sql = @"
+                    INSERT INTO dbo.sync_Log (LoteId, Entidad, Nivel, Mensaje, DetalleTecnico, FechaRegistro)
+                    VALUES (@LoteId, 'STOCK', @Nivel, @Mensaje, @Detalle, GETDATE());";
+                using var cmd = new SqlCommand(sql, conn);
+                cmd.Parameters.AddWithValue("@LoteId", loteId);
+                cmd.Parameters.AddWithValue("@Nivel", nivel);
+                cmd.Parameters.AddWithValue("@Mensaje", mensaje);
+                cmd.Parameters.AddWithValue("@Detalle", (object?)detalle ?? DBNull.Value);
+                await cmd.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch (Exception exLog)
+            {
+                _logger.LogWarning(exLog, "No se pudo registrar log de Stock en sync_Log.");
+            }
+        }
 
         private async Task PrecargarUltimoEstadoAsync()
         {
@@ -586,6 +645,9 @@ namespace IntegradorFlexForce.Services
             _currentStatus.ProgresoActual = 0;
             _currentStatus.ProgresoTotal = 100;
 
+            var linkedCts = CrearLinkedCts(ct);
+            ct = linkedCts.Token;
+
             try
             {
                 await AsegurarEsquemaBDForceAsync(ct);
@@ -645,6 +707,19 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.FechaFin = DateTime.Now;
+                transaccion.DuracionSegundos = (decimal)Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                transaccion.Estado = "DETENIDO";
+                await RegistrarLogStockAsync(loteId, "WARN", "Sincronización de Stock detenida manualmente por el usuario.", null);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Proceso de Stock detenido manualmente por el usuario.";
+                return transaccion;
+            }
             catch (Exception ex)
             {
                 swTotal.Stop();
@@ -653,6 +728,7 @@ namespace IntegradorFlexForce.Services
                 transaccion.TotalErrores = 1;
                 transaccion.Estado = "FALLIDO";
 
+                await RegistrarLogStockAsync(loteId, "ERROR", $"Error en sincronización de Stock: {ex.Message}", ex.ToString());
                 _currentStatus.EstadoActual = "ERROR";
                 _currentStatus.UltimoLoteErrores = 1;
                 _currentStatus.FaseDetalle = $"Error en sincronización de stock: {ex.Message}";
@@ -661,6 +737,7 @@ namespace IntegradorFlexForce.Services
             }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }

@@ -1771,7 +1771,27 @@
             background: #059669;
             box-shadow: 0 6px 14px rgba(16,185,129,0.4);
         }
-        .btn-pill-outline:disabled, .btn-pill-primary:disabled, .btn-pill-success:disabled, .btn-pill-consultar:disabled {
+        .btn-pill-danger {
+            background: #ef4444;
+            border: 1px solid #dc2626;
+            color: #ffffff;
+            border-radius: 999px;
+            padding: 8px 18px;
+            font-size: 12.5px;
+            font-weight: 700;
+            cursor: pointer;
+            box-shadow: 0 4px 10px rgba(239,68,68,0.28);
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            transition: all 0.18s ease;
+            font-family: inherit;
+        }
+        .btn-pill-danger:hover:not(:disabled) {
+            background: #dc2626;
+            box-shadow: 0 6px 14px rgba(220,38,38,0.4);
+        }
+        .btn-pill-outline:disabled, .btn-pill-primary:disabled, .btn-pill-success:disabled, .btn-pill-consultar:disabled, .btn-pill-danger:disabled {
             opacity: 0.55;
             cursor: not-allowed;
             pointer-events: none;
@@ -3334,6 +3354,9 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 Sincronizar Todo el Módulo
             </button>
+            <button id="btnDetenerClientes" class="btn-pill-danger" onclick="detenerProcesoModulo('clientes')" disabled title="Detiene de forma segura el proceso en curso">
+                ⏹ Detener Proceso
+            </button>
         </div>
 
         <!-- BANNER DE ESTADO Y PROGRESO (CON ICONO CILÍNDRICO AZUL 3D) -->
@@ -3616,6 +3639,9 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 Sincronizar Todo el Módulo
             </button>
+            <button id="btnDetenerProductos" class="btn-pill-danger" onclick="detenerProcesoModulo('productos')" disabled title="Detiene de forma segura el proceso en curso">
+                ⏹ Detener Proceso
+            </button>
         </div>
 
         <!-- BANNER DE ESTADO Y PROGRESO (CON ICONO CILÍNDRICO AZUL 3D) -->
@@ -3877,6 +3903,9 @@
             <button id="btnSyncVend" class="btn-pill-primary vend" onclick="ejecutarSincronizacionVendedores()">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 2. Sincronizar Vendedores y Equipos
+            </button>
+            <button id="btnDetenerVendedores" class="btn-pill-danger" onclick="detenerProcesoModulo('vendedores')" disabled title="Detiene de forma segura el proceso en curso">
+                ⏹ Detener Proceso
             </button>
         </div>
 
@@ -4145,6 +4174,9 @@
             <button id="btnSyncStock" class="btn-pill-primary stock" onclick="ejecutarSincronizacionStock()">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                 2. Sincronizar Stock en Línea
+            </button>
+            <button id="btnDetenerStock" class="btn-pill-danger" onclick="detenerProcesoModulo('stock')" disabled title="Detiene de forma segura el proceso en curso">
+                ⏹ Detener Proceso
             </button>
         </div>
 
@@ -6499,6 +6531,10 @@
             inicializarVistaTraddeUpdate();
         } else if (vista === 'automatizacion') {
             inicializarMonitorAutomatizacion();
+        } else if (vista === 'logs') {
+            cargarLogs();
+        } else if (vista === 'historial') {
+            cargarLotes();
         }
 
         if (vista !== 'automatizacion') {
@@ -6506,6 +6542,25 @@
         }
         if (vista !== 'tradde') {
             detenerPollingTraddeUpdate();
+        }
+    }
+
+    async function detenerProcesoModulo(modulo) {
+        try {
+            const res = await fetch(`/api/sync/detener?modulo=${encodeURIComponent(modulo)}`, { method: 'POST' });
+            const data = await res.json();
+            if (data.detenido) {
+                mostrarToast(data.message || 'Señal de detención enviada.', 'warn');
+            } else {
+                mostrarToast(data.message || 'No hay ningún proceso activo en ejecución.', 'info');
+            }
+            if (modulo === 'clientes') cargarEstado();
+            else if (modulo === 'productos') cargarEstadoProductos();
+            else if (modulo === 'vendedores') cargarEstadoVendedores();
+            else if (modulo === 'stock') cargarEstadoStock();
+            cargarLogs();
+        } catch (err) {
+            mostrarToast('Error al enviar señal de detención: ' + err.message, 'error');
         }
     }
 
@@ -7509,17 +7564,20 @@ async function ejecutarSincronizacion(modo) {
             }
 
             const tieneErroresCli = !s.isRunning && ((s.ultimoLoteErrores > 0) || ['ERROR', 'ERROR_CRITICO', 'CON_ERRORES', 'FALLIDO'].includes(s.estadoActual));
+            const fueDetenidoCli = !s.isRunning && s.estadoActual === 'DETENIDO';
             const pct = s.porcentaje || 0;
             document.getElementById('barraProgreso').style.width = (s.isRunning ? Math.max(pct, 4) : ((s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES') ? 100 : 0)) + '%';
             document.getElementById('lblProgresoTexto').textContent = `${(s.progresoActual || 0).toLocaleString()} / ${(s.progresoTotal || 0).toLocaleString()} (${pct}%)`;
 
             const badge = document.getElementById('badgeEstado');
-            badge.className = 'status-pill ' + (s.isRunning ? 'running' : (tieneErroresCli ? 'error' : 'completed'));
-            badge.innerHTML = `<span class="dot"></span>${tieneErroresCli ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual}`;
+            badge.className = 'status-pill ' + (s.isRunning ? 'running' : ((tieneErroresCli || fueDetenidoCli) ? 'error' : 'completed'));
+            badge.innerHTML = `<span class="dot"></span>${fueDetenidoCli ? 'DETENIDO' : (tieneErroresCli ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual)}`;
 
             document.getElementById('btnSyncClientes').disabled = s.isRunning;
             document.getElementById('btnSyncZonas').disabled = s.isRunning;
             document.getElementById('btnSyncTodo').disabled = s.isRunning;
+            const btnDetCli = document.getElementById('btnDetenerClientes');
+            if (btnDetCli) btnDetCli.disabled = !s.isRunning;
 
             document.getElementById('kpiErrores').textContent = s.ultimoLoteErrores || 0;
             document.getElementById('legendValError').textContent = s.ultimoLoteErrores || 0;
@@ -7527,12 +7585,18 @@ async function ejecutarSincronizacion(modo) {
             statusCliCache = s;
             actualizarResumenGlobalDashboard();
 
-            if (syncCliEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresCli)) {
+            if (s.isRunning && document.getElementById('vistaLogs')?.classList.contains('active')) {
+                cargarLogs();
+            }
+
+            if (syncCliEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresCli || fueDetenidoCli)) {
                 syncCliEstabaCorriendo = false;
                 cargarLotes();
                 cargarLogs();
-                if (tieneErroresCli) {
-                    mostrarToast(`Sincronización finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise «Ver Detalles y Errores de Auditoría».`, 'error');
+                if (fueDetenidoCli) {
+                    mostrarToast('Sincronización detenida por el usuario.', 'warn');
+                } else if (tieneErroresCli) {
+                    mostrarToast(`Sincronización finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise «Logs» o Auditoría.`, 'error');
                 } else {
                     mostrarToast('Sincronización de Clientes finalizada exitosamente.', 'success');
                 }
@@ -9052,13 +9116,14 @@ async function ejecutarSincronizacion(modo) {
             }
 
             const tieneErroresProd = !s.isRunning && ((s.ultimoLoteErrores > 0) || ['ERROR', 'ERROR_CRITICO', 'CON_ERRORES', 'FALLIDO'].includes(s.estadoActual));
+            const fueDetenidoProd = !s.isRunning && s.estadoActual === 'DETENIDO';
             const pct = s.porcentaje || 0;
             document.getElementById('barraProgresoProd').style.width = (s.isRunning ? Math.max(pct, 4) : ((s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES') ? 100 : 0)) + '%';
             document.getElementById('lblProgresoTextoProd').textContent = `${(s.progresoActual || 0).toLocaleString()} / ${(s.progresoTotal || 0).toLocaleString()} (${pct}%)`;
 
             const badge = document.getElementById('badgeEstadoProd');
-            badge.className = 'status-pill ' + (s.isRunning ? 'running' : (tieneErroresProd ? 'error' : 'completed'));
-            badge.innerHTML = `<span class="dot"></span>${tieneErroresProd ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual}`;
+            badge.className = 'status-pill ' + (s.isRunning ? 'running' : ((tieneErroresProd || fueDetenidoProd) ? 'error' : 'completed'));
+            badge.innerHTML = `<span class="dot"></span>${fueDetenidoProd ? 'DETENIDO' : (tieneErroresProd ? ('CON ERRORES (' + (s.ultimoLoteErrores || 1) + ')') : s.estadoActual)}`;
 
             statusProdCache = s;
             actualizarResumenGlobalDashboard();
@@ -9073,8 +9138,13 @@ async function ejecutarSincronizacion(modo) {
             if (bPrecios) bPrecios.disabled = s.isRunning;
             const bTodo = document.getElementById('btnSyncProdTodo');
             if (bTodo) bTodo.disabled = s.isRunning;
+            const btnDetProd = document.getElementById('btnDetenerProductos');
+            if (btnDetProd) btnDetProd.disabled = !s.isRunning;
 
             if (s.isRunning) {
+                if (document.getElementById('vistaLogs')?.classList.contains('active')) {
+                    cargarLogs();
+                }
                 const elBar4 = document.getElementById('hubRow4Bar');
                 if (elBar4) elBar4.style.width = Math.max(pct, 8) + '%';
                 const elPct4 = document.getElementById('hubRow4Pct');
@@ -9086,12 +9156,14 @@ async function ejecutarSincronizacion(modo) {
                 }
             }
 
-            if (syncProdEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresProd)) {
+            if (syncProdEstabaCorriendo && !s.isRunning && (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES' || tieneErroresProd || fueDetenidoProd)) {
                 syncProdEstabaCorriendo = false;
                 cargarLotes();
                 cargarLogs();
-                if (tieneErroresProd) {
-                    mostrarToast(`Sincronización de Productos finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise Auditoría.`, 'error');
+                if (fueDetenidoProd) {
+                    mostrarToast('Sincronización de Productos detenida por el usuario.', 'warn');
+                } else if (tieneErroresProd) {
+                    mostrarToast(`Sincronización de Productos finalizada con ${s.ultimoLoteErrores || 1} error(es). Revise Logs/Auditoría.`, 'error');
                 } else {
                     mostrarToast('Sincronización de Productos finalizada exitosamente.', 'success');
                 }
@@ -9346,6 +9418,9 @@ async function ejecutarSincronizacion(modo) {
                 } else if (esError) {
                     badge.className = 'status-pill error';
                     badge.innerHTML = `<span class="dot"></span>DETENIDO POR ERROR`;
+                } else if (s.estadoActual === 'DETENIDO') {
+                    badge.className = 'status-pill error';
+                    badge.innerHTML = `<span class="dot"></span>DETENIDO`;
                 } else {
                     badge.className = 'status-pill completed';
                     badge.innerHTML = `<span class="dot"></span>${s.estadoActual || 'EN ESPERA'}`;
@@ -9395,6 +9470,8 @@ async function ejecutarSincronizacion(modo) {
                     ? `<svg class="spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Sincronizando...`
                     : `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> 2. Sincronizar Vendedores y Equipos`;
             }
+            const btnDetVend = document.getElementById('btnDetenerVendedores');
+            if (btnDetVend) btnDetVend.disabled = !s.isRunning;
 
             // Actualizar Hub Card 3
             const hubBatch = document.getElementById('hubMod3LastBatch');
@@ -9408,8 +9485,10 @@ async function ejecutarSincronizacion(modo) {
                 syncVendEstabaCorriendo = false;
                 cargarLotes();
                 cargarLogs();
-                if (s.estadoActual === 'COMPLETADO') {
-                    mostrarToast('Sincronización de Vendedores completada exitosamente.', 'success');
+                if (s.estadoActual === 'COMPLETADO' || s.estadoActual === 'CON_ERRORES') {
+                    mostrarToast(s.ultimoLoteErrores > 0 ? `Vendedores finalizado con ${s.ultimoLoteErrores} error(es).` : 'Sincronización de Vendedores completada exitosamente.', s.ultimoLoteErrores > 0 ? 'error' : 'success');
+                } else if (s.estadoActual === 'DETENIDO') {
+                    mostrarToast('Sincronización de Vendedores detenida por el usuario.', 'warn');
                 } else if (esError) {
                     mostrarToast('Sincronización de Vendedores detenida por error: ' + s.faseDetalle, 'error');
                 }
@@ -9630,6 +9709,9 @@ async function ejecutarSincronizacion(modo) {
                 } else if (esError) {
                     badge.className = 'status-pill error';
                     badge.innerHTML = `<span class="dot"></span>DETENIDO POR ERROR`;
+                } else if (s.estadoActual === 'DETENIDO') {
+                    badge.className = 'status-pill error';
+                    badge.innerHTML = `<span class="dot"></span>DETENIDO`;
                 } else {
                     badge.className = 'status-pill completed';
                     badge.innerHTML = `<span class="dot"></span>${s.estadoActual || 'EN ESPERA'}`;
@@ -9677,6 +9759,8 @@ async function ejecutarSincronizacion(modo) {
                     ? `<svg class="spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg> Sincronizando...`
                     : `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> 2. Sincronizar Stock en Línea`;
             }
+            const btnDetStock = document.getElementById('btnDetenerStock');
+            if (btnDetStock) btnDetStock.disabled = !s.isRunning;
 
             statusStockCache = s;
             actualizarResumenGlobalDashboard();
@@ -9687,6 +9771,8 @@ async function ejecutarSincronizacion(modo) {
                 cargarLogs();
                 if (s.estadoActual === 'COMPLETADO') {
                     mostrarToast('Sincronización de Stock completada exitosamente.', 'success');
+                } else if (s.estadoActual === 'DETENIDO') {
+                    mostrarToast('Sincronización de Stock detenida por el usuario.', 'warn');
                 } else if (esError) {
                     mostrarToast('Sincronización de Stock detenida por error: ' + s.faseDetalle, 'error');
                 }

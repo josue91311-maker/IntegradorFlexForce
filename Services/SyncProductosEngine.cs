@@ -20,8 +20,12 @@ namespace IntegradorFlexForce.Services
         private readonly string _connectionStringAntiguo;
         private readonly ILogger<SyncProductosEngine> _logger;
         private static readonly SemaphoreSlim _syncLock = new(1, 1);
+        private static CancellationTokenSource? _activeCts;
+        private static readonly object _ctsLock = new();
+        private const int MaxErroresConsecutivosAutoStop = 5;
 
         private readonly SyncStatusDto _currentStatus = new();
+        private Guid? _activeLoteId;
         private SyncPreviewDto? _lastPreview;
 
         // Caches de IDs con diferencias detectadas para aplicar en lote
@@ -42,6 +46,41 @@ namespace IntegradorFlexForce.Services
             _connectionStringForce = config.GetConnectionString("ForceGVD") ?? "";
             _connectionStringAntiguo = config.GetConnectionString("ERPAntiguo") ?? "";
             _logger = logger;
+        }
+
+        private static CancellationTokenSource CrearLinkedCts(CancellationToken externalCt)
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+            lock (_ctsLock)
+            {
+                _activeCts?.Dispose();
+                _activeCts = linked;
+            }
+            return linked;
+        }
+
+        private static void LiberarLinkedCts(CancellationTokenSource linked)
+        {
+            lock (_ctsLock)
+            {
+                if (ReferenceEquals(_activeCts, linked))
+                {
+                    _activeCts = null;
+                }
+            }
+            linked.Dispose();
+        }
+
+        public bool SolicitarDetencion()
+        {
+            lock (_ctsLock)
+            {
+                if (_activeCts == null || _activeCts.IsCancellationRequested)
+                    return false;
+                _activeCts.Cancel();
+                _currentStatus.FaseDetalle = "Deteniendo proceso de Productos por solicitud del usuario...";
+                return true;
+            }
         }
 
         public SyncStatusDto GetCurrentStatus() => _currentStatus;
@@ -1111,13 +1150,17 @@ namespace IntegradorFlexForce.Services
                 Usuario = usuario
             };
 
-            await RegistrarInicioLoteAsync(transaccion, ct);
-            await RegistrarLogAsync(loteId, transaccion.Entidad, "INFO", null, null,
-                $"Iniciando sincronización manual de Productos (Sub-Módulo: {subModulo})...", null, ct);
+            var linkedCts = CrearLinkedCts(ct);
+            var runCt = linkedCts.Token;
+            _activeLoteId = loteId;
 
             try
             {
-                var preview = await AnalizarCambiosPendientesAsync(ct);
+                await RegistrarInicioLoteAsync(transaccion, CancellationToken.None);
+                await RegistrarLogAsync(loteId, transaccion.Entidad, "INFO", null, null,
+                    $"Iniciando sincronización manual de Productos (Sub-Módulo: {subModulo})...", null, CancellationToken.None);
+
+                var preview = await AnalizarCambiosPendientesAsync(runCt);
 
                 transaccion.TotalEscaneados = preview.ResumenPorTabla.Sum(x => x.TotalOrigen);
                 transaccion.TotalNuevos = preview.ResumenPorTabla.Sum(x => x.InsertsDetectados);
@@ -1168,17 +1211,18 @@ namespace IntegradorFlexForce.Services
                     var ids = _idsProductosConCambios.ToList();
                     for (int i = 0; i < ids.Count; i += batchSize)
                     {
-                        ct.ThrowIfCancellationRequested();
+                        runCt.ThrowIfCancellationRequested();
                         var lote = ids.Skip(i).Take(batchSize).ToList();
                         _currentStatus.FaseDetalle = $"Sincronizando Productos Maestros: {Math.Min(i + batchSize, ids.Count):N0} de {ids.Count:N0}";
-                        var (p, e) = await ProcesarLoteProductosMaestrosAsync(lote, ct);
+                        var (p, e) = await ProcesarLoteProductosMaestrosAsync(lote, runCt);
                         procesados += p;
                         errores += e;
                         _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
+                        if (e >= MaxErroresConsecutivosAutoStop && p == 0) break;
                     }
                     await RegistrarLogAsync(loteId, "PRODUCTOS", "INFO", null, null,
-                        $"Etapa 1 (Productos Maestros): {_idsProductosConCambios.Count:N0} analizados, {procesados:N0} procesados acumulados.", null, ct);
-                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, ct);
+                        $"Etapa 1 (Productos Maestros): {_idsProductosConCambios.Count:N0} analizados, {procesados:N0} procesados acumulados.", null, CancellationToken.None);
+                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, CancellationToken.None);
                 }
 
                 // 2. PRESENTACIONES Y FACTORES
@@ -1187,17 +1231,18 @@ namespace IntegradorFlexForce.Services
                     var ids = _idsUnidadesConCambios.ToList();
                     for (int i = 0; i < ids.Count; i += batchSize)
                     {
-                        ct.ThrowIfCancellationRequested();
+                        runCt.ThrowIfCancellationRequested();
                         var lote = ids.Skip(i).Take(batchSize).ToList();
                         _currentStatus.FaseDetalle = $"Sincronizando Presentaciones y Factores: {Math.Min(i + batchSize, ids.Count):N0} de {ids.Count:N0}";
-                        var (p, e) = await ProcesarLoteUnidadesAsync(lote, ct);
+                        var (p, e) = await ProcesarLoteUnidadesAsync(lote, runCt);
                         procesados += p;
                         errores += e;
                         _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
+                        if (e >= MaxErroresConsecutivosAutoStop && p == 0) break;
                     }
                     await RegistrarLogAsync(loteId, "PRODUCTOS", "INFO", null, null,
-                        $"Etapa 2 (Presentaciones y Factores): {_idsUnidadesConCambios.Count:N0} analizados, {procesados:N0} procesados acumulados.", null, ct);
-                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, ct);
+                        $"Etapa 2 (Presentaciones y Factores): {_idsUnidadesConCambios.Count:N0} analizados, {procesados:N0} procesados acumulados.", null, CancellationToken.None);
+                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, CancellationToken.None);
                 }
 
                 // 3. CATÁLOGOS Y PORTAFOLIOS
@@ -1206,14 +1251,15 @@ namespace IntegradorFlexForce.Services
                     if (_idsCatalogoProductoInactivarForce.Count > 0)
                     {
                         using var connForce = new SqlConnection(_connectionStringForce);
-                        await connForce.OpenAsync(ct);
+                        await connForce.OpenAsync(runCt);
                         var idsBaja = _idsCatalogoProductoInactivarForce.ToList();
                         for (int i = 0; i < idsBaja.Count; i += batchSize)
                         {
+                            runCt.ThrowIfCancellationRequested();
                             var lote = idsBaja.Skip(i).Take(batchSize).ToList();
                             var sql = $"UPDATE dbo.ctg_CatalogoProducto SET Estado = 0, FechaModificacion = GETDATE() WHERE ID IN ({string.Join(",", lote)});";
                             using var cmd = new SqlCommand(sql, connForce) { CommandTimeout = 60 };
-                            await cmd.ExecuteNonQueryAsync(ct);
+                            await cmd.ExecuteNonQueryAsync(runCt);
                             procesados += lote.Count;
                             _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
                         }
@@ -1224,18 +1270,19 @@ namespace IntegradorFlexForce.Services
                         var ids = _idsItemsPortafolioConCambios.ToList();
                         for (int i = 0; i < ids.Count; i += batchSize)
                         {
-                            ct.ThrowIfCancellationRequested();
+                            runCt.ThrowIfCancellationRequested();
                             var lote = ids.Skip(i).Take(batchSize).ToList();
                             _currentStatus.FaseDetalle = $"Sincronizando Catálogos y Portafolios: {Math.Min(i + batchSize, ids.Count):N0} de {ids.Count:N0}";
-                            var (p, e) = await ProcesarLoteCatalogosAsync(lote, ct);
+                            var (p, e) = await ProcesarLoteCatalogosAsync(lote, runCt);
                             procesados += p;
                             errores += e;
                             _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
+                            if (e >= MaxErroresConsecutivosAutoStop && p == 0) break;
                         }
                     }
                     await RegistrarLogAsync(loteId, "PRODUCTOS", "INFO", null, null,
-                        $"Etapa 3 (Catálogos y Portafolios): procesados acumulados: {procesados:N0}.", null, ct);
-                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, ct);
+                        $"Etapa 3 (Catálogos y Portafolios): procesados acumulados: {procesados:N0}.", null, CancellationToken.None);
+                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, CancellationToken.None);
                 }
 
                 // 4. LISTAS DE PRECIOS Y ESCALAS
@@ -1244,14 +1291,15 @@ namespace IntegradorFlexForce.Services
                     if (_idsEscalasInactivarForce.Count > 0)
                     {
                         using var connForce = new SqlConnection(_connectionStringForce);
-                        await connForce.OpenAsync(ct);
+                        await connForce.OpenAsync(runCt);
                         var idsBaja = _idsEscalasInactivarForce.ToList();
                         for (int i = 0; i < idsBaja.Count; i += batchSize)
                         {
+                            runCt.ThrowIfCancellationRequested();
                             var lote = idsBaja.Skip(i).Take(batchSize).ToList();
                             var sql = $"UPDATE dbo.prc_PrecioEscala SET Esvigente = 0, FechaModificacion = GETDATE() WHERE ID IN ({string.Join(",", lote)});";
                             using var cmd = new SqlCommand(sql, connForce) { CommandTimeout = 60 };
-                            await cmd.ExecuteNonQueryAsync(ct);
+                            await cmd.ExecuteNonQueryAsync(runCt);
                             procesados += lote.Count;
                             _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
                         }
@@ -1262,18 +1310,19 @@ namespace IntegradorFlexForce.Services
                         var ids = _idsEscalasConCambios.ToList();
                         for (int i = 0; i < ids.Count; i += batchSize)
                         {
-                            ct.ThrowIfCancellationRequested();
+                            runCt.ThrowIfCancellationRequested();
                             var lote = ids.Skip(i).Take(batchSize).ToList();
                             _currentStatus.FaseDetalle = $"Sincronizando Precios y Escalas: {Math.Min(i + batchSize, ids.Count):N0} de {ids.Count:N0}";
-                            var (p, e) = await ProcesarLotePreciosEscalasAsync(lote, ct);
+                            var (p, e) = await ProcesarLotePreciosEscalasAsync(lote, runCt);
                             procesados += p;
                             errores += e;
                             _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + lote.Count);
+                            if (e >= MaxErroresConsecutivosAutoStop && p == 0) break;
                         }
                     }
                     await RegistrarLogAsync(loteId, "PRODUCTOS", "INFO", null, null,
-                        $"Etapa 4 (Precios y Escalas): procesados acumulados: {procesados:N0}.", null, ct);
-                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, ct);
+                        $"Etapa 4 (Precios y Escalas): procesados acumulados: {procesados:N0}.", null, CancellationToken.None);
+                    await ActualizarProgresoLoteAsync(transaccion, procesados, errores, CancellationToken.None);
                 }
 
                 swTotal.Stop();
@@ -1284,17 +1333,33 @@ namespace IntegradorFlexForce.Services
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = errores > 0 ? "CON_ERRORES" : "EXITOSO";
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, transaccion.Entidad, errores > 0 ? "WARN" : "INFO", null, null,
-                    $"Sincronización de Productos ({subModulo}) completada: {procesados:N0} procesados, {errores:N0} errores en {transaccion.DuracionSegundos}s.", null, ct);
+                    $"Sincronización de Productos ({subModulo}) completada: {procesados:N0} procesados, {errores:N0} errores en {transaccion.DuracionSegundos}s.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimoLoteProcesados = procesados;
                 _currentStatus.UltimoLoteErrores = errores;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
-                _currentStatus.EstadoActual = "COMPLETADO";
-                _currentStatus.FaseDetalle = $"Sincronización de Productos completada: {procesados:N0} registros en {_currentStatus.UltimaDuracionSegundos}s.";
+                _currentStatus.EstadoActual = errores > 0 ? "CON_ERRORES" : "COMPLETADO";
+                _currentStatus.FaseDetalle = errores > 0
+                    ? $"Productos finalizado con {errores:N0} error(es) en {_currentStatus.UltimaDuracionSegundos}s ({procesados:N0} procesados). Revise Auditoría/Logs."
+                    : $"Sincronización de Productos completada: {procesados:N0} registros en {_currentStatus.UltimaDuracionSegundos}s.";
 
+                return transaccion;
+            }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                transaccion.Estado = "DETENIDO";
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                await RegistrarLogAsync(loteId, transaccion.Entidad, "WARN", null, null,
+                    $"Sincronización de Productos ({subModulo}) detenida manualmente por el usuario.", null, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Proceso de Productos detenido manualmente por el usuario.";
                 return transaccion;
             }
             catch (Exception ex)
@@ -1312,6 +1377,8 @@ namespace IntegradorFlexForce.Services
             }
             finally
             {
+                _activeLoteId = null;
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }
@@ -1425,10 +1492,14 @@ namespace IntegradorFlexForce.Services
                         }
                     }
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     errores++;
                     _logger.LogWarning(ex, "Error sincronizando producto ID {Id}", idProdOrigen);
+                    await RegistrarLogAsync(_activeLoteId, "PRODUCTOS", "ERROR", idProdOrigen, null,
+                        $"Error sincronizando producto: {ex.Message}", ex.ToString(), CancellationToken.None);
+                    if (errores >= MaxErroresConsecutivosAutoStop && procesados == 0) break;
                 }
             }
 
@@ -1513,10 +1584,14 @@ namespace IntegradorFlexForce.Services
                         }
                     }
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     errores++;
                     _logger.LogWarning(ex, "Error sincronizando unidad ID {Id}", idUnidadOrigen);
+                    await RegistrarLogAsync(_activeLoteId, "PRODUCTOS_UNIDADES", "ERROR", idUnidadOrigen, null,
+                        $"Error sincronizando unidad: {ex.Message}", ex.ToString(), CancellationToken.None);
+                    if (errores >= MaxErroresConsecutivosAutoStop && procesados == 0) break;
                 }
             }
 
@@ -1630,10 +1705,14 @@ namespace IntegradorFlexForce.Services
                         }
                     }
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     errores++;
                     _logger.LogWarning(ex, "Error sincronizando catálogo producto");
+                    await RegistrarLogAsync(_activeLoteId, "PRODUCTOS_CATALOGOS", "ERROR", null, null,
+                        $"Error sincronizando catálogo producto: {ex.Message}", ex.ToString(), CancellationToken.None);
+                    if (errores >= MaxErroresConsecutivosAutoStop && procesados == 0) break;
                 }
             }
 
@@ -1853,10 +1932,14 @@ namespace IntegradorFlexForce.Services
                         }
                     }
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
                     errores++;
                     _logger.LogWarning(ex, "Error sincronizando escala precio ID {Id}", it.IdEscala);
+                    await RegistrarLogAsync(_activeLoteId, "PRODUCTOS_PRECIOS", "ERROR", it.IdEscala, null,
+                        $"Error sincronizando escala precio: {ex.Message}", ex.ToString(), CancellationToken.None);
+                    if (errores >= MaxErroresConsecutivosAutoStop && procesados == 0) break;
                 }
             }
 

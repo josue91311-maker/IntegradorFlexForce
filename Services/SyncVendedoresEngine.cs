@@ -20,6 +20,9 @@ namespace IntegradorFlexForce.Services
         private readonly string _connectionStringAntiguo;
         private readonly ILogger<SyncVendedoresEngine> _logger;
         private readonly SemaphoreSlim _syncLock = new(1, 1);
+        private static CancellationTokenSource? _activeCts;
+        private static readonly object _ctsLock = new();
+        private const int MaxErroresConsecutivosAutoStop = 5;
 
         private readonly SyncStatusDto _currentStatus = new();
         private SyncPreviewDto? _lastPreview;
@@ -42,6 +45,41 @@ namespace IntegradorFlexForce.Services
 
         public SyncStatusDto GetCurrentStatus() => _currentStatus;
         public SyncPreviewDto? GetLastPreview() => _lastPreview;
+
+        private static CancellationTokenSource CrearLinkedCts(CancellationToken externalCt)
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+            lock (_ctsLock)
+            {
+                _activeCts?.Dispose();
+                _activeCts = linked;
+            }
+            return linked;
+        }
+
+        private static void LiberarLinkedCts(CancellationTokenSource linked)
+        {
+            lock (_ctsLock)
+            {
+                if (ReferenceEquals(_activeCts, linked))
+                {
+                    _activeCts = null;
+                }
+            }
+            linked.Dispose();
+        }
+
+        public bool SolicitarDetencion()
+        {
+            lock (_ctsLock)
+            {
+                if (_activeCts == null || _activeCts.IsCancellationRequested)
+                    return false;
+                _activeCts.Cancel();
+                _currentStatus.FaseDetalle = "Deteniendo proceso de Vendedores por solicitud del usuario...";
+                return true;
+            }
+        }
 
         private bool _esquemaVerificado = false;
         private async Task AsegurarEsquemaBDForceAsync(CancellationToken ct)
@@ -988,10 +1026,14 @@ END;";
                 Usuario = usuario
             };
 
-            await RegistrarInicioLoteAsync(transaccion, ct);
+            var linkedCts = CrearLinkedCts(ct);
+            ct = linkedCts.Token;
+
+            await RegistrarInicioLoteAsync(transaccion, CancellationToken.None);
 
             int procesados = 0;
             int erroresCount = 0;
+            int erroresConsecutivosVendedores = 0;
 
             try
             {
@@ -1328,16 +1370,26 @@ END;";
                             cmdSp.Parameters.AddWithValue("@ID_Sucursal_Origen", r.GetInt32(7));
                             await cmdSp.ExecuteNonQueryAsync(ct);
                             procesados++;
+                            erroresConsecutivosVendedores = 0;
                             _currentStatus.ProgresoActual = procesados;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
                         }
                         catch (Exception ex)
                         {
                             erroresCount++;
+                            erroresConsecutivosVendedores++;
                             _logger.LogWarning(ex, "Error al sincronizar vendedor {PKID} ({Cod})", pkid, codVend);
-                            await RegistrarLogAsync(loteId, "VENDEDORES", "ERROR", pkid, codVend, $"Error al sincronizar vendedor: {ex.Message}", ex.ToString(), ct);
+                            await RegistrarLogAsync(loteId, "VENDEDORES", "ERROR", pkid, codVend, $"Error al sincronizar vendedor: {ex.Message}", ex.ToString(), CancellationToken.None);
                             if (string.Equals(tipoEjecucion, "MANUAL", StringComparison.OrdinalIgnoreCase))
                             {
                                 throw new InvalidOperationException($"Detenido por error en Vendedor {codVend} (ID {pkid}): {ex.Message}", ex);
+                            }
+                            if (erroresConsecutivosVendedores >= MaxErroresConsecutivosAutoStop)
+                            {
+                                throw new InvalidOperationException($"Auto-detenido tras {MaxErroresConsecutivosAutoStop} errores consecutivos en Vendedores. Último error ({codVend}): {ex.Message}", ex);
                             }
                         }
                     }
@@ -1347,16 +1399,30 @@ END;";
                 transaccion.TotalErrores = erroresCount;
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = erroresCount > 0 ? "CON_ERRORES" : "EXITOSO";
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "VENDEDORES", erroresCount > 0 ? "WARN" : "INFO", null, null,
-                    $"Ciclo Vendedores finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {procesados} registros procesados, {erroresCount} errores.", null, ct);
+                    $"Ciclo Vendedores finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {procesados} registros procesados, {erroresCount} errores.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimoLoteProcesados = procesados;
                 _currentStatus.UltimoLoteErrores = erroresCount;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
-                _currentStatus.EstadoActual = "COMPLETADO";
+                _currentStatus.EstadoActual = erroresCount > 0 ? "CON_ERRORES" : "COMPLETADO";
                 _currentStatus.FaseDetalle = $"Sincronización de Vendedores finalizada: {procesados} registros procesados ({erroresCount} errores) en {_currentStatus.UltimaDuracionSegundos}s.";
+            }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.Estado = "DETENIDO";
+                transaccion.TotalErrores = erroresCount;
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                await RegistrarLogAsync(loteId, "VENDEDORES", "WARN", null, null, "Sincronización de Vendedores detenida manualmente por el usuario.", null, CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimoLoteErrores = erroresCount;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Proceso de Vendedores detenido manualmente por el usuario.";
             }
             catch (Exception ex)
             {
@@ -1364,8 +1430,8 @@ END;";
                 transaccion.Estado = "FALLIDO";
                 transaccion.TotalErrores = Math.Max(1, erroresCount);
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
-                await RegistrarLogAsync(loteId, "VENDEDORES", "FATAL", null, null, $"Fallo en sincronización de Vendedores: {ex.Message}", ex.ToString(), ct);
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarLogAsync(loteId, "VENDEDORES", "FATAL", null, null, $"Fallo en sincronización de Vendedores: {ex.Message}", ex.ToString(), CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 _logger.LogError(ex, "Error al ejecutar sincronización del Módulo de Vendedores.");
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimoLoteErrores = transaccion.TotalErrores;
@@ -1375,6 +1441,7 @@ END;";
             }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }

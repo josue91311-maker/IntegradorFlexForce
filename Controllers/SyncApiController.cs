@@ -228,6 +228,59 @@ namespace IntegradorFlexForce.Controllers
             return Accepted(new { message = "Carga masiva de Rutas y Zonas (Set-Based Fast Engine) iniciada en segundo plano." });
         }
 
+        [HttpPost("detener")]
+        public IActionResult DetenerProceso([FromQuery] string modulo = "todos")
+        {
+            string mod = (modulo ?? "todos").Trim().ToLowerInvariant();
+            bool detenido = false;
+            var modulosDetenidos = new System.Collections.Generic.List<string>();
+
+            if (mod == "clientes" || mod == "todos")
+            {
+                if (_syncEngine.SolicitarDetencion())
+                {
+                    detenido = true;
+                    modulosDetenidos.Add("Clientes");
+                }
+            }
+            if (mod == "productos" || mod == "todos")
+            {
+                if (_productosEngine.SolicitarDetencion())
+                {
+                    detenido = true;
+                    modulosDetenidos.Add("Productos");
+                }
+            }
+            if (mod == "vendedores" || mod == "todos")
+            {
+                if (_vendedoresEngine.SolicitarDetencion())
+                {
+                    detenido = true;
+                    modulosDetenidos.Add("Vendedores");
+                }
+            }
+            if (mod == "stock" || mod == "todos")
+            {
+                if (_stockEngine.SolicitarDetencion())
+                {
+                    detenido = true;
+                    modulosDetenidos.Add("Stock");
+                }
+            }
+
+            if (!detenido)
+            {
+                return Ok(new { detenido = false, message = "No había ningún proceso activo en ejecución para detener en este módulo." });
+            }
+
+            return Ok(new
+            {
+                detenido = true,
+                modulos = modulosDetenidos,
+                message = $"Señal de detención enviada correctamente ({string.Join(", ", modulosDetenidos)}). Esperando cierre seguro del registro actual..."
+            });
+        }
+
         [HttpGet("config")]
         public async Task<IActionResult> GetConfig(CancellationToken ct)
         {

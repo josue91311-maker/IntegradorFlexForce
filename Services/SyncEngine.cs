@@ -25,12 +25,50 @@ namespace IntegradorFlexForce.Services
         private static readonly SemaphoreSlim _schemaLock = new(1, 1);
         private static SyncStatusDto _currentStatus = new();
         private static volatile bool _esquemaVerificado = false;
+        private static CancellationTokenSource? _activeCts;
+        private static readonly object _ctsLock = new();
+        private const int MaxErroresConsecutivosAutoStop = 5;
 
         private static HashSet<int> _idsClientesConCambios = new();
         private static HashSet<int> _idsDireccionesZonaConCambios = new();
         private static HashSet<int> _idsDireccionesZonaQuitadas = new();
         private static HashSet<int> _idsRutaZonaDiaObsoletas = new();
         private static HashSet<int> _idsCreditosConCambios = new();
+
+        private static CancellationTokenSource CrearLinkedCts(CancellationToken externalCt)
+        {
+            var linked = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
+            lock (_ctsLock)
+            {
+                _activeCts?.Dispose();
+                _activeCts = linked;
+            }
+            return linked;
+        }
+
+        private static void LiberarLinkedCts(CancellationTokenSource linked)
+        {
+            lock (_ctsLock)
+            {
+                if (ReferenceEquals(_activeCts, linked))
+                {
+                    _activeCts = null;
+                }
+            }
+            linked.Dispose();
+        }
+
+        public bool SolicitarDetencion()
+        {
+            lock (_ctsLock)
+            {
+                if (_activeCts == null || _activeCts.IsCancellationRequested)
+                    return false;
+                _activeCts.Cancel();
+                _currentStatus.FaseDetalle = "Deteniendo proceso por solicitud del usuario...";
+                return true;
+            }
+        }
 
         public SyncEngine(IConfiguration config, ILogger<SyncEngine> logger)
         {
@@ -1966,15 +2004,18 @@ namespace IntegradorFlexForce.Services
                 Usuario = usuario
             };
 
+            using var linkedCts = CrearLinkedCts(ct);
+            var runCt = linkedCts.Token;
+
             try
             {
-                await RegistrarInicioLoteAsync(transaccion, ct);
-                var config = await CargarConfiguracionAsync(ct);
+                await RegistrarInicioLoteAsync(transaccion, runCt);
+                var config = await CargarConfiguracionAsync(runCt);
 
                 // Sincronizar primero maestros secundarios (solo actúa si detecta cambios; registra errores reales en sync_Log)
-                var (secCambios, secErrores, secErrorMsg) = await SincronizarMaestrosSecundariosClientesAsync(loteId, ct);
+                var (secCambios, secErrores, secErrorMsg) = await SincronizarMaestrosSecundariosClientesAsync(loteId, runCt);
 
-                var preview = await AnalizarCambiosPendientesAsync(ct);
+                var preview = await AnalizarCambiosPendientesAsync(runCt);
                 var resumenCli = preview.ResumenPorTabla.FirstOrDefault(x => x.CodigoTabla == "CLIENTES");
                 var resumenDir = preview.ResumenPorTabla.FirstOrDefault(x => x.CodigoTabla == "DIRECCIONES");
                 var resumenZonas = preview.ResumenPorTabla.FirstOrDefault(x => x.CodigoTabla == "ZONAS_RUTAS");
@@ -2030,6 +2071,9 @@ namespace IntegradorFlexForce.Services
                 _currentStatus.ProgresoActual = 0;
 
                 int erroresCount = secErrores;
+                int erroresConsecutivos = 0;
+                bool detenidoPorErrorSistematico = false;
+                string ultimoErrorMsg = "";
 
                 // -------------------------------------------------------------
                 // SUB-ETAPA 1: CLIENTES Y PERSONAS / DIRECCIONES
@@ -2040,28 +2084,45 @@ namespace IntegradorFlexForce.Services
                     _currentStatus.EstadoActual = "APLICANDO_CAMBIOS_CLIENTES";
                     int batchSize = config.TamanoLote > 0 ? config.TamanoLote : 500;
 
-                    for (int i = 0; i < idsPendientes.Count; i += batchSize)
+                    for (int i = 0; i < idsPendientes.Count && !detenidoPorErrorSistematico; i += batchSize)
                     {
-                        ct.ThrowIfCancellationRequested();
+                        runCt.ThrowIfCancellationRequested();
                         var loteIds = idsPendientes.Skip(i).Take(batchSize).ToList();
                         _currentStatus.FaseDetalle = $"Sincronizando Clientes y Direcciones: {Math.Min(i + batchSize, idsPendientes.Count):N0} de {idsPendientes.Count:N0}";
 
-                        var clientesDetalle = (await ObtenerDetalleClientesAsync(loteIds, ct))
+                        var clientesDetalle = (await ObtenerDetalleClientesAsync(loteIds, runCt))
                             .OrderBy(c => c.EstadoCliente)
                             .ToList();
 
                         foreach (var cliente in clientesDetalle)
                         {
+                            runCt.ThrowIfCancellationRequested();
                             try
                             {
-                                await EjecutarUpsertClienteAsync(cliente, ct);
+                                await EjecutarUpsertClienteAsync(cliente, runCt);
+                                erroresConsecutivos = 0;
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                throw;
                             }
                             catch (Exception exCliente)
                             {
                                 erroresCount++;
+                                erroresConsecutivos++;
+                                ultimoErrorMsg = exCliente.Message;
                                 _logger.LogError(exCliente, "Error procesando cliente ID={ID}, Codigo={Codigo}", cliente.ID_Cliente, cliente.CodigoCliente);
                                 await RegistrarLogAsync(loteId, "CLIENTES", "ERROR", cliente.ID_Cliente, cliente.CodigoCliente, 
-                                    $"Fallo al sincronizar cliente: {exCliente.Message}", exCliente.ToString(), ct);
+                                    $"Fallo al sincronizar cliente: {exCliente.Message}", exCliente.ToString(), CancellationToken.None);
+
+                                if (erroresConsecutivos >= MaxErroresConsecutivosAutoStop)
+                                {
+                                    detenidoPorErrorSistematico = true;
+                                    await RegistrarLogAsync(loteId, "CLIENTES", "FATAL", cliente.ID_Cliente, cliente.CodigoCliente,
+                                        $"Proceso auto-detenido tras {MaxErroresConsecutivosAutoStop} errores consecutivos. Último error: {exCliente.Message}",
+                                        exCliente.ToString(), CancellationToken.None);
+                                    break;
+                                }
                             }
                             finally
                             {
@@ -2080,12 +2141,12 @@ namespace IntegradorFlexForce.Services
                 // (Skip inteligente inmediato si está al día con 0 diferencias)
                 // -------------------------------------------------------------
                 int zonasActualizadas = 0;
-                if (incluirZonas)
+                if (incluirZonas && !detenidoPorErrorSistematico)
                 {
                     if (idsZonas.Count > 0 || idsQuitados.Count > 0 || idsRzdObsoletas.Count > 0)
                     {
                         _currentStatus.EstadoActual = "APLICANDO_CAMBIOS_ZONAS";
-                        var (zCambios, zErrores) = await ProcesarZonasDiferenciasAsync(loteId, config.TamanoLote, ct);
+                        var (zCambios, zErrores) = await ProcesarZonasDiferenciasAsync(loteId, config.TamanoLote, runCt);
                         zonasActualizadas = zCambios;
                         erroresCount += zErrores;
                     }
@@ -2100,12 +2161,12 @@ namespace IntegradorFlexForce.Services
                 // (Skip inteligente inmediato si está al día con 0 diferencias)
                 // -------------------------------------------------------------
                 int creditosActualizados = 0;
-                if (incluirZonas)
+                if (incluirZonas && !detenidoPorErrorSistematico)
                 {
                     if (idsCreditos.Count > 0)
                     {
                         _currentStatus.EstadoActual = "APLICANDO_CAMBIOS_CREDITOS";
-                        var (cCambios, cErrores) = await ProcesarCreditosDiferenciasAsync(loteId, config.TamanoLote, ct);
+                        var (cCambios, cErrores) = await ProcesarCreditosDiferenciasAsync(loteId, config.TamanoLote, runCt);
                         creditosActualizados = cCambios;
                         erroresCount += cErrores;
                     }
@@ -2120,9 +2181,11 @@ namespace IntegradorFlexForce.Services
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = erroresCount > 0 ? "CON_ERRORES" : "EXITOSO";
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "CLIENTES", erroresCount > 0 ? "WARN" : "INFO", null, null,
-                    $"Ciclo Clientes finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {transaccion.TotalNuevos} nuevos, {transaccion.TotalModificados} modificados, {zonasActualizadas} zonas, {creditosActualizados} créditos, {erroresCount} errores.", null, ct);
+                    detenidoPorErrorSistematico
+                        ? $"Ciclo Clientes auto-detenido por errores consecutivos en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s ({erroresCount} errores). Último error: {ultimoErrorMsg}"
+                        : $"Ciclo Clientes finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {transaccion.TotalNuevos} nuevos, {transaccion.TotalModificados} modificados, {zonasActualizadas} zonas, {creditosActualizados} créditos, {erroresCount} errores.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimoLoteProcesados = idsPendientes.Count + zonasActualizadas + creditosActualizados;
@@ -2132,10 +2195,25 @@ namespace IntegradorFlexForce.Services
                 _currentStatus.UltimoLoteErrores = erroresCount;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
                 _currentStatus.EstadoActual = erroresCount > 0 ? "CON_ERRORES" : "COMPLETADO";
-                _currentStatus.FaseDetalle = erroresCount > 0
-                    ? $"Finalizado con {erroresCount} error(es) en {_currentStatus.UltimaDuracionSegundos}s (revise Detalles y Errores de Auditoría). Procesados: {idsPendientes.Count} clientes, {zonasActualizadas} zonas, {creditosActualizados} créditos."
-                    : $"Sincronización finalizada en {_currentStatus.UltimaDuracionSegundos}s. Procesados: {idsPendientes.Count} clientes/direcciones, {zonasActualizadas} zonas, {creditosActualizados} créditos.";
+                _currentStatus.FaseDetalle = detenidoPorErrorSistematico
+                    ? $"Auto-detenido tras {MaxErroresConsecutivosAutoStop} errores consecutivos ({erroresCount} errores totales). Revise Auditoría/Logs. Último error: {ultimoErrorMsg}"
+                    : (erroresCount > 0
+                        ? $"Finalizado con {erroresCount} error(es) en {_currentStatus.UltimaDuracionSegundos}s (revise Detalles y Errores de Auditoría). Procesados: {idsPendientes.Count} clientes, {zonasActualizadas} zonas, {creditosActualizados} créditos."
+                        : $"Sincronización finalizada en {_currentStatus.UltimaDuracionSegundos}s. Procesados: {idsPendientes.Count} clientes/direcciones, {zonasActualizadas} zonas, {creditosActualizados} créditos.");
 
+                return transaccion;
+            }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.Estado = "DETENIDO";
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                await RegistrarLogAsync(loteId, "CLIENTES", "WARN", null, null, "Sincronización detenida manualmente por el usuario.", null, CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Proceso detenido manualmente por el usuario.";
                 return transaccion;
             }
             catch (Exception ex)
@@ -2143,14 +2221,15 @@ namespace IntegradorFlexForce.Services
                 transaccion.Estado = "FALLIDO";
                 swTotal.Stop();
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
-                await RegistrarLogAsync(loteId, "CLIENTES", "FATAL", null, null, "Error crítico en el proceso de sincronización", ex.ToString(), ct);
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarLogAsync(loteId, "CLIENTES", "FATAL", null, null, "Error crítico en el proceso de sincronización", ex.ToString(), CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 _currentStatus.EstadoActual = "ERROR_CRITICO";
                 _currentStatus.FaseDetalle = $"Error crítico: {ex.Message}";
                 throw;
             }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }
@@ -2182,39 +2261,69 @@ namespace IntegradorFlexForce.Services
                 Usuario = usuario
             };
 
+            var linkedCts = CrearLinkedCts(ct);
+            var runCt = linkedCts.Token;
+
             try
             {
-                await RegistrarInicioLoteAsync(transaccion, ct);
-                var config = await CargarConfiguracionAsync(ct);
+                await RegistrarInicioLoteAsync(transaccion, runCt);
+                var config = await CargarConfiguracionAsync(runCt);
 
-                var preview = await AnalizarCambiosPendientesAsync(ct);
+                var preview = await AnalizarCambiosPendientesAsync(runCt);
                 var resumenZonas = preview.ResumenPorTabla.FirstOrDefault(x => x.CodigoTabla == "ZONAS_RUTAS");
                 transaccion.TotalEscaneados = resumenZonas?.TotalOrigen ?? 0;
                 transaccion.TotalNuevos = resumenZonas?.InsertsDetectados ?? 0;
                 transaccion.TotalModificados = (resumenZonas?.UpdatesDetectados ?? 0) + (resumenZonas?.DeletesBajasDetectados ?? 0);
 
-                var (cambios, errores) = await ProcesarZonasDiferenciasAsync(loteId, config.TamanoLote, ct);
+                var (cambios, errores) = await ProcesarZonasDiferenciasAsync(loteId, config.TamanoLote, runCt);
 
                 swTotal.Stop();
                 transaccion.TotalErrores = errores;
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = errores > 0 ? "CON_ERRORES" : "EXITOSO";
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS", errores > 0 ? "WARN" : "INFO", null, null,
-                    $"Ciclo Zonas y Rutas finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {cambios} cambios procesados, {errores} errores.", null, ct);
+                    $"Ciclo Zonas y Rutas finalizado en {Math.Round(swTotal.Elapsed.TotalSeconds, 2)}s: {cambios} cambios procesados, {errores} errores.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimoLoteZonasActualizadas = cambios;
                 _currentStatus.UltimoLoteErrores = errores;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
-                _currentStatus.EstadoActual = "COMPLETADO";
-                _currentStatus.FaseDetalle = $"Zonas y Rutas actualizadas: {cambios} registros en {_currentStatus.UltimaDuracionSegundos}s.";
+                _currentStatus.EstadoActual = errores > 0 ? "CON_ERRORES" : "COMPLETADO";
+                _currentStatus.FaseDetalle = errores > 0
+                    ? $"Zonas y Rutas finalizado con {errores} error(es) en {_currentStatus.UltimaDuracionSegundos}s. Procesados: {cambios}."
+                    : $"Zonas y Rutas actualizadas: {cambios} registros en {_currentStatus.UltimaDuracionSegundos}s.";
 
                 return transaccion;
             }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.Estado = "DETENIDO";
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                await RegistrarLogAsync(loteId, "ZONAS_RUTAS", "WARN", null, null, "Sincronización de Zonas detenida manualmente por el usuario.", null, CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Proceso de Zonas detenido manualmente por el usuario.";
+                return transaccion;
+            }
+            catch (Exception ex)
+            {
+                swTotal.Stop();
+                transaccion.Estado = "FALLIDO";
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                await RegistrarLogAsync(loteId, "ZONAS_RUTAS", "FATAL", null, null, $"Error crítico en Zonas y Rutas: {ex.Message}", ex.ToString(), CancellationToken.None);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                _currentStatus.EstadoActual = "ERROR_CRITICO";
+                _currentStatus.FaseDetalle = $"Error crítico en Zonas: {ex.Message}";
+                throw;
+            }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }
@@ -2248,13 +2357,16 @@ namespace IntegradorFlexForce.Services
                 Usuario = usuario
             };
 
+            var linkedCts = CrearLinkedCts(ct);
+            var runCt = linkedCts.Token;
+
             try
             {
-                await RegistrarInicioLoteAsync(transaccion, ct);
-                await AsegurarEsquemaBDForceAsync(ct);
+                await RegistrarInicioLoteAsync(transaccion, runCt);
+                await AsegurarEsquemaBDForceAsync(runCt);
 
                 using var conn = new SqlConnection(_connectionStringForce);
-                await conn.OpenAsync(ct);
+                await conn.OpenAsync(runCt);
 
                 using var cmd = new SqlCommand("dbo.usp_Sync_SincronizarCaracteristicasClientes", conn)
                 {
@@ -2271,7 +2383,7 @@ namespace IntegradorFlexForce.Services
                     cmd.Parameters.AddWithValue("@CodigoClienteEspecifico", DBNull.Value);
                 }
 
-                await cmd.ExecuteNonQueryAsync(ct);
+                await cmd.ExecuteNonQueryAsync(runCt);
 
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
@@ -2282,9 +2394,9 @@ namespace IntegradorFlexForce.Services
                 transaccion.TotalNuevos = 0;
                 transaccion.TotalErrores = 0;
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "INFO", null, null, 
-                    $"Sincronización masiva de características completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, ct);
+                    $"Sincronización masiva de características completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
@@ -2298,6 +2410,19 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.FechaFin = DateTime.Now;
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                transaccion.Estado = "DETENIDO";
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "WARN", null, null,
+                    "Carga masiva de características detenida manualmente por el usuario.", null, CancellationToken.None);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Carga masiva de características detenida por el usuario.";
+                return transaccion;
+            }
             catch (Exception ex)
             {
                 swTotal.Stop();
@@ -2306,9 +2431,9 @@ namespace IntegradorFlexForce.Services
                 transaccion.Estado = "ERROR";
                 transaccion.TotalErrores = 1;
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "ERROR", null, null, 
-                    "Error al ejecutar carga masiva de características: " + ex.Message, ex.ToString(), ct);
+                    "Error al ejecutar carga masiva de características: " + ex.Message, ex.ToString(), CancellationToken.None);
 
                 _currentStatus.EstadoActual = "ERROR";
                 _currentStatus.FaseDetalle = "Error en carga masiva de características: " + ex.Message;
@@ -2317,6 +2442,7 @@ namespace IntegradorFlexForce.Services
             }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }
@@ -2350,13 +2476,16 @@ namespace IntegradorFlexForce.Services
                 Usuario = usuario
             };
 
+            var linkedCts = CrearLinkedCts(ct);
+            var runCt = linkedCts.Token;
+
             try
             {
-                await RegistrarInicioLoteAsync(transaccion, ct);
-                await AsegurarEsquemaBDForceAsync(ct);
+                await RegistrarInicioLoteAsync(transaccion, runCt);
+                await AsegurarEsquemaBDForceAsync(runCt);
 
                 using var conn = new SqlConnection(_connectionStringForce);
-                await conn.OpenAsync(ct);
+                await conn.OpenAsync(runCt);
 
                 using var cmd = new SqlCommand("dbo.usp_Sync_SincronizarCarteraRutasMasivo", conn)
                 {
@@ -2373,7 +2502,7 @@ namespace IntegradorFlexForce.Services
                     cmd.Parameters.AddWithValue("@CodigoClienteEspecifico", DBNull.Value);
                 }
 
-                await cmd.ExecuteNonQueryAsync(ct);
+                await cmd.ExecuteNonQueryAsync(runCt);
 
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
@@ -2384,9 +2513,9 @@ namespace IntegradorFlexForce.Services
                 transaccion.TotalNuevos = 0;
                 transaccion.TotalErrores = 0;
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "INFO", null, null, 
-                    $"Sincronización masiva de Rutas y Zonas completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, ct);
+                    $"Sincronización masiva de Rutas y Zonas completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
@@ -2400,6 +2529,19 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
+            catch (OperationCanceledException)
+            {
+                swTotal.Stop();
+                transaccion.FechaFin = DateTime.Now;
+                transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
+                transaccion.Estado = "DETENIDO";
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
+                await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "WARN", null, null,
+                    "Carga masiva de Rutas y Zonas detenida manualmente por el usuario.", null, CancellationToken.None);
+                _currentStatus.EstadoActual = "DETENIDO";
+                _currentStatus.FaseDetalle = "Carga masiva de Rutas y Zonas detenida por el usuario.";
+                return transaccion;
+            }
             catch (Exception ex)
             {
                 swTotal.Stop();
@@ -2408,9 +2550,9 @@ namespace IntegradorFlexForce.Services
                 transaccion.Estado = "ERROR";
                 transaccion.TotalErrores = 1;
 
-                await RegistrarFinLoteAsync(transaccion, ct);
+                await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "ERROR", null, null, 
-                    "Error al ejecutar carga masiva de Rutas y Zonas: " + ex.Message, ex.ToString(), ct);
+                    "Error al ejecutar carga masiva de Rutas y Zonas: " + ex.Message, ex.ToString(), CancellationToken.None);
 
                 _currentStatus.EstadoActual = "ERROR";
                 _currentStatus.FaseDetalle = "Error en carga masiva de Rutas y Zonas: " + ex.Message;
@@ -2419,6 +2561,7 @@ namespace IntegradorFlexForce.Services
             }
             finally
             {
+                LiberarLinkedCts(linkedCts);
                 _currentStatus.IsRunning = false;
                 _syncLock.Release();
             }
@@ -2513,7 +2656,10 @@ namespace IntegradorFlexForce.Services
             }
 
             // 2. SEGUNDO: Aplicar Altas y Reasignaciones vigentes desde el ERP Antiguo
-            for (int i = 0; i < idsCambiados.Count; i += batchSize)
+            int erroresConsecutivos = 0;
+            bool detenidoPorErrorSistematico = false;
+
+            for (int i = 0; i < idsCambiados.Count && !detenidoPorErrorSistematico; i += batchSize)
             {
                 ct.ThrowIfCancellationRequested();
                 var loteIds = idsCambiados.Skip(i).Take(batchSize).ToList();
@@ -2545,24 +2691,42 @@ namespace IntegradorFlexForce.Services
 
                 foreach (var item in carteraDetalle)
                 {
+                    ct.ThrowIfCancellationRequested();
                     try
                     {
                         string keyZD = $"{(item.CodigoZonaVenta ?? "").Trim()}_{item.DiaDeSemana}";
                         vendedoresVigentesPorZonaDia.TryGetValue(keyZD, out var vendsVigentes);
                         await EjecutarVincularCarteraRutaAsync(item, vendsVigentes, ct);
                         procesados++;
+                        erroresConsecutivos = 0;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
                         errores++;
+                        erroresConsecutivos++;
                         await RegistrarLogAsync(loteId, "ZONAS_RUTAS", "ERROR", item.ID_Direccion, item.CodigoCliente,
-                            $"Error vinculando zona ({item.CodigoZonaVenta}): {ex.Message}", ex.ToString(), ct);
+                            $"Error vinculando zona ({item.CodigoZonaVenta}): {ex.Message}", ex.ToString(), CancellationToken.None);
+
+                        if (erroresConsecutivos >= MaxErroresConsecutivosAutoStop)
+                        {
+                            detenidoPorErrorSistematico = true;
+                            await RegistrarLogAsync(loteId, "ZONAS_RUTAS", "FATAL", item.ID_Direccion, item.CodigoCliente,
+                                $"Sub-etapa Zonas auto-detenida tras {MaxErroresConsecutivosAutoStop} errores consecutivos. Último error: {ex.Message}",
+                                ex.ToString(), CancellationToken.None);
+                            break;
+                        }
                     }
                     finally
                     {
                         _currentStatus.ProgresoActual = Math.Min(_currentStatus.ProgresoTotal, _currentStatus.ProgresoActual + 1);
                     }
                 }
+
+                if (detenidoPorErrorSistematico) break;
 
                 // Pase final de consolidación por (Zona, Ruta, Vendedor, Día) para garantizar que ningún SP previo haya desactivado
                 // un vendedor co-existente válido en la misma zona y día (ej: 02VRP04 y 02VRP06 en 02MDM004A Día 6)
@@ -2591,9 +2755,11 @@ namespace IntegradorFlexForce.Services
             _currentStatus.ProgresoTotal = idsCreditos.Count;
             int errores = 0;
             int procesados = 0;
+            int erroresConsecutivos = 0;
+            bool detenidoPorErrorSistematico = false;
             if (batchSize <= 0) batchSize = 500;
 
-            for (int i = 0; i < idsCreditos.Count; i += batchSize)
+            for (int i = 0; i < idsCreditos.Count && !detenidoPorErrorSistematico; i += batchSize)
             {
                 ct.ThrowIfCancellationRequested();
                 var loteIds = idsCreditos.Skip(i).Take(batchSize).ToList();
@@ -2603,16 +2769,32 @@ namespace IntegradorFlexForce.Services
 
                 foreach (var item in creditosDetalle)
                 {
+                    ct.ThrowIfCancellationRequested();
                     try
                     {
                         await EjecutarUpsertCreditoCatalogoAsync(item, ct);
                         procesados++;
+                        erroresConsecutivos = 0;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
                     }
                     catch (Exception ex)
                     {
                         errores++;
+                        erroresConsecutivos++;
                         await RegistrarLogAsync(loteId, "CREDITOS", "ERROR", item.ID_LineaCredito, item.CodigoCliente,
-                            $"Error vinculando línea de crédito portafolio ({item.CodigoPortafolio}): {ex.Message}", ex.ToString(), ct);
+                            $"Error vinculando línea de crédito portafolio ({item.CodigoPortafolio}): {ex.Message}", ex.ToString(), CancellationToken.None);
+
+                        if (erroresConsecutivos >= MaxErroresConsecutivosAutoStop)
+                        {
+                            detenidoPorErrorSistematico = true;
+                            await RegistrarLogAsync(loteId, "CREDITOS", "FATAL", item.ID_LineaCredito, item.CodigoCliente,
+                                $"Sub-etapa Créditos auto-detenida tras {MaxErroresConsecutivosAutoStop} errores consecutivos. Último error: {ex.Message}",
+                                ex.ToString(), CancellationToken.None);
+                            break;
+                        }
                     }
                     finally
                     {
