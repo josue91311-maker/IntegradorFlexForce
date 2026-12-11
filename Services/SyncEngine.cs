@@ -2102,7 +2102,7 @@ namespace IntegradorFlexForce.Services
                                 await EjecutarUpsertClienteAsync(cliente, runCt);
                                 erroresConsecutivos = 0;
                             }
-                            catch (OperationCanceledException)
+                            catch (Exception exCancel) when (exCancel is OperationCanceledException || runCt.IsCancellationRequested)
                             {
                                 throw;
                             }
@@ -2203,7 +2203,7 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
-            catch (OperationCanceledException)
+            catch (Exception exCancel) when (exCancel is OperationCanceledException || runCt.IsCancellationRequested)
             {
                 swTotal.Stop();
                 transaccion.Estado = "DETENIDO";
@@ -2297,7 +2297,7 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
-            catch (OperationCanceledException)
+            catch (Exception exCancel) when (exCancel is OperationCanceledException || runCt.IsCancellationRequested)
             {
                 swTotal.Stop();
                 transaccion.Estado = "DETENIDO";
@@ -2421,7 +2421,7 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
-            catch (OperationCanceledException)
+            catch (Exception exCancel) when (exCancel is OperationCanceledException || runCt.IsCancellationRequested)
             {
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
@@ -2557,7 +2557,7 @@ namespace IntegradorFlexForce.Services
 
                 return transaccion;
             }
-            catch (OperationCanceledException)
+            catch (Exception exCancel) when (exCancel is OperationCanceledException || runCt.IsCancellationRequested)
             {
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
@@ -2734,7 +2734,7 @@ namespace IntegradorFlexForce.Services
                         procesados++;
                         erroresConsecutivos = 0;
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception exCancel) when (exCancel is OperationCanceledException || ct.IsCancellationRequested)
                     {
                         throw;
                     }
@@ -2771,6 +2771,7 @@ namespace IntegradorFlexForce.Services
 
                 foreach (var rutaUnica in rutasUnicasLote)
                 {
+                    ct.ThrowIfCancellationRequested();
                     string keyZD = $"{(rutaUnica.CodigoZonaVenta ?? "").Trim()}_{rutaUnica.DiaDeSemana}";
                     vendedoresVigentesPorZonaDia.TryGetValue(keyZD, out var vendsVigentes);
                     await AplicarConsolidacionDirectaRutaZonaAsync(rutaUnica, vendsVigentes, ct);
@@ -2810,7 +2811,7 @@ namespace IntegradorFlexForce.Services
                         procesados++;
                         erroresConsecutivos = 0;
                     }
-                    catch (OperationCanceledException)
+                    catch (Exception exCancel) when (exCancel is OperationCanceledException || ct.IsCancellationRequested)
                     {
                         throw;
                     }
