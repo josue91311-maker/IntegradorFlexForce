@@ -79,6 +79,10 @@ namespace IntegradorFlexForce.Services
 
                 // Alinear retroactivamente per_Persona para vendedores de vnd_Vendedor que falten
                 const string sqlAlinearVendedores = @"
+                    DECLARE @IDDocDef int;
+                    SELECT TOP 1 @IDDocDef = ID FROM dbo.cat_TipoDocIdentidad WHERE Codigo IN ('1', '01', 'DNI') OR Abreviacion = 'DNI' ORDER BY Estado DESC, ID ASC;
+                    IF @IDDocDef IS NULL SELECT TOP 1 @IDDocDef = ID FROM dbo.cat_TipoDocIdentidad ORDER BY ID ASC;
+
                     INSERT INTO dbo.per_Persona (
                         TipoEntidad, IDCliente, IDProveedor, IDVendedor,
                         NombreCompleto, NombreComercial, DocIdentidad, IDTipoDocIdentidad,
@@ -90,7 +94,7 @@ namespace IntegradorFlexForce.Services
                         LEFT(LTRIM(RTRIM(ISNULL(v.NombreCompleto, v.Codigo))), 200),
                         LEFT(LTRIM(RTRIM(ISNULL(v.NombreCorto, v.NombreCompleto))), 200),
                         LEFT(LTRIM(RTRIM(ISNULL(v.DocumentoIdentidad, v.Codigo))), 20),
-                        ISNULL(v.IDTipoDocIdentidad, 19),
+                        ISNULL(v.IDTipoDocIdentidad, @IDDocDef),
                         NULLIF(v.Telefono, ''), NULLIF(v.Email, ''), NULL,
                         ISNULL(v.Estado, 1),
                         ISNULL(v.FechaCreacion, GETDATE()),
@@ -1315,7 +1319,7 @@ END;";
                             cmdSp.Parameters.AddWithValue("@NombreCompleto", r.GetString(2));
                             cmdSp.Parameters.AddWithValue("@NombreCorto", r.GetString(3));
                             cmdSp.Parameters.AddWithValue("@DocumentoIdentidad", r.GetString(4));
-                            cmdSp.Parameters.AddWithValue("@IDTipoDocIdentidad", 19);
+                            cmdSp.Parameters.AddWithValue("@IDTipoDocIdentidad", DBNull.Value);
                             cmdSp.Parameters.AddWithValue("@FechaNacimiento", DBNull.Value);
                             cmdSp.Parameters.AddWithValue("@Email", DBNull.Value);
                             cmdSp.Parameters.AddWithValue("@Telefono", DBNull.Value);

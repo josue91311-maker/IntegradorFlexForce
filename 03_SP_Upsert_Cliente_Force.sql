@@ -55,6 +55,11 @@ CREATE OR ALTER PROCEDURE dbo.usp_Sync_UpsertCliente
     @Campo4                     nvarchar(255) = NULL,
     @Campo5                     nvarchar(255) = NULL,
     @CaracteristicasJson        nvarchar(max) = NULL,
+
+    -- Descripciones reales de maestros secundarios desde ERP Antiguo (opcionales)
+    @CodigoRealCategoriaCliente nvarchar(50)  = NULL,
+    @DescripcionCategoriaCliente nvarchar(255) = NULL,
+    @DescripcionTipoNegocio     nvarchar(255) = NULL,
     
     -- Parámetro de salida
     @IDClienteGenerado          int OUTPUT
@@ -67,54 +72,164 @@ BEGIN
         BEGIN TRANSACTION;
 
         -- -------------------------------------------------------------
-        -- PASO 1: RESOLUCIÓN DE CLAVES FORÁNEAS (CATÁLOGOS)
+        -- PASO 1: RESOLUCIÓN DE CLAVES FORÁNEAS (CATÁLOGOS Y MAESTROS SECUNDARIOS)
         -- -------------------------------------------------------------
+        -- 1.A TIPO DE PERSONA (NAT vs JUR según RUC 20... de 11 dígitos)
+        IF NOT EXISTS (SELECT 1 FROM cat_TipoPersona)
+        BEGIN
+            INSERT INTO cat_TipoPersona (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion)
+            VALUES ('NAT', 'Persona Natural', 1, GETDATE(), GETDATE()),
+                   ('JUR', 'Persona Juridica', 1, GETDATE(), GETDATE());
+        END
+
+        DECLARE @DocLimpioEval nvarchar(20) = LTRIM(RTRIM(ISNULL(@DocIdentidad, '')));
+        DECLARE @CodTipoPersonaResuelto nvarchar(20) = CASE
+            WHEN LEN(@DocLimpioEval) = 11 AND LEFT(@DocLimpioEval, 2) = '20' THEN 'JUR'
+            WHEN UPPER(LTRIM(RTRIM(ISNULL(@TipoPersona, '')))) IN ('JUR', '2') THEN 'JUR'
+            ELSE 'NAT'
+        END;
+
         DECLARE @IDTipoPersona int;
-        SELECT TOP 1 @IDTipoPersona = ID FROM cat_TipoPersona WHERE Codigo = @TipoPersona OR Descripcion LIKE @TipoPersona + '%';
-        IF @IDTipoPersona IS NULL SELECT TOP 1 @IDTipoPersona = ID FROM cat_TipoPersona WHERE Estado = 1;
+        SELECT TOP 1 @IDTipoPersona = ID
+        FROM cat_TipoPersona
+        WHERE Codigo = @CodTipoPersonaResuelto
+           OR (@CodTipoPersonaResuelto = 'JUR' AND Descripcion LIKE '%Jur%dica%')
+           OR (@CodTipoPersonaResuelto = 'NAT' AND Descripcion LIKE '%Natural%')
+        ORDER BY Estado DESC, ID ASC;
 
+        IF @IDTipoPersona IS NULL SELECT TOP 1 @IDTipoPersona = ID FROM cat_TipoPersona WHERE Estado = 1 ORDER BY ID ASC;
+
+        -- 1.B TIPO DE DOCUMENTO DE IDENTIDAD (DNI=1, RUC=6, CE=4, PAS=7)
         DECLARE @IDTipoDocIdentidad int;
-        SELECT TOP 1 @IDTipoDocIdentidad = ID FROM cat_TipoDocIdentidad WHERE Codigo = @TipoDocIdentidad OR Abreviacion = @TipoDocIdentidad;
-        IF @IDTipoDocIdentidad IS NULL SELECT TOP 1 @IDTipoDocIdentidad = ID FROM cat_TipoDocIdentidad WHERE Estado = 1;
+        SELECT TOP 1 @IDTipoDocIdentidad = ID
+        FROM cat_TipoDocIdentidad
+        WHERE Codigo = @TipoDocIdentidad
+           OR Abreviacion = @TipoDocIdentidad
+           OR (@TipoDocIdentidad = '6' AND (Abreviacion = 'RUC' OR Descripcion LIKE '%Contribuyente%' OR Descripcion LIKE '%RUC%'))
+           OR (@TipoDocIdentidad = '1' AND (Abreviacion = 'DNI' OR Descripcion LIKE '%DNI%'))
+           OR (@TipoDocIdentidad = '4' AND (Abreviacion IN ('CE', 'CEX') OR Descripcion LIKE '%Extranjer%'))
+        ORDER BY Estado DESC, ID ASC;
 
-        -- RESOLVER / AUTO-CREAR CATEGORIA CLIENTE (cat_CategoriaCliente)
+        IF @IDTipoDocIdentidad IS NULL AND NULLIF(LTRIM(RTRIM(@TipoDocIdentidad)), '') IS NOT NULL
+        BEGIN
+            DECLARE @DescTipoDocNuevo nvarchar(150) = CASE @TipoDocIdentidad
+                WHEN '6' THEN 'Registro Unico de Contribuyentes'
+                WHEN '1' THEN 'Libreta Electoral DNI'
+                WHEN '4' THEN 'Carnet de Extranjería'
+                WHEN '7' THEN 'Pasaporte'
+                ELSE 'Documento ' + @TipoDocIdentidad
+            END;
+            DECLARE @AbrevTipoDocNuevo nvarchar(20) = CASE @TipoDocIdentidad
+                WHEN '6' THEN 'RUC'
+                WHEN '1' THEN 'DNI'
+                WHEN '4' THEN 'CE'
+                WHEN '7' THEN 'PAS'
+                ELSE @TipoDocIdentidad
+            END;
+            INSERT INTO cat_TipoDocIdentidad (Codigo, Descripcion, Abreviacion, Estado, FechaCreacion, FechaModificacion)
+            VALUES (@TipoDocIdentidad, @DescTipoDocNuevo, @AbrevTipoDocNuevo, 1, GETDATE(), GETDATE());
+            SET @IDTipoDocIdentidad = SCOPE_IDENTITY();
+        END
+        IF @IDTipoDocIdentidad IS NULL SELECT TOP 1 @IDTipoDocIdentidad = ID FROM cat_TipoDocIdentidad WHERE Estado = 1 ORDER BY ID ASC;
+
+        -- 1.C RESOLVER / AUTO-CREAR CATEGORIA CLIENTE CON CÓDIGO Y DESCRIPCIÓN REAL (cat_CategoriaCliente)
         DECLARE @IDCategoriaCliente int;
+        DECLARE @IDCatExtra int = TRY_CAST(@CodigoCategoriaCliente AS int);
+        DECLARE @DescCatReal nvarchar(255) = NULLIF(LTRIM(RTRIM(@DescripcionCategoriaCliente)), '');
+        DECLARE @CodCatReal nvarchar(50) = NULLIF(LTRIM(RTRIM(@CodigoRealCategoriaCliente)), '');
+
         SELECT TOP 1 @IDCategoriaCliente = ID 
         FROM cat_CategoriaCliente 
-        WHERE IDExtra = TRY_CAST(@CodigoCategoriaCliente AS int) 
-           OR Codigo = @CodigoCategoriaCliente;
+        WHERE (@IDCatExtra IS NOT NULL AND IDExtra = @IDCatExtra)
+           OR Codigo = @CodigoCategoriaCliente
+           OR (@CodCatReal IS NOT NULL AND @IDCatExtra IS NOT NULL AND Codigo = CONCAT(@CodCatReal, @IDCatExtra));
 
-        IF @IDCategoriaCliente IS NULL AND @CodigoCategoriaCliente IS NOT NULL
+        IF @IDCategoriaCliente IS NOT NULL AND @DescCatReal IS NOT NULL
         BEGIN
+            UPDATE cat_CategoriaCliente
+            SET Descripcion = @DescCatReal,
+                IDExtra = ISNULL(IDExtra, @IDCatExtra),
+                FechaModificacion = GETDATE()
+            WHERE ID = @IDCategoriaCliente
+              AND (Descripcion LIKE 'CATEGORIA %' OR Descripcion = '');
+        END
+
+        IF @IDCategoriaCliente IS NULL AND @CodigoCategoriaCliente IS NOT NULL AND @CodigoCategoriaCliente <> '0'
+        BEGIN
+            DECLARE @CodCatInsert nvarchar(50) = COALESCE(@CodCatReal, @CodigoCategoriaCliente);
+            IF EXISTS (SELECT 1 FROM cat_CategoriaCliente WHERE Codigo = @CodCatInsert)
+            BEGIN
+                SET @CodCatInsert = LEFT(CONCAT(@CodCatInsert, ISNULL(CAST(@IDCatExtra AS varchar(15)), '_X')), 50);
+            END
+
             INSERT INTO cat_CategoriaCliente (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
-            VALUES (@CodigoCategoriaCliente, 'CATEGORIA ' + @CodigoCategoriaCliente, 1, GETDATE(), GETDATE(), TRY_CAST(@CodigoCategoriaCliente AS int));
+            VALUES (
+                @CodCatInsert,
+                ISNULL(@DescCatReal, 'CATEGORIA ' + @CodigoCategoriaCliente),
+                1, GETDATE(), GETDATE(), @IDCatExtra
+            );
             SET @IDCategoriaCliente = SCOPE_IDENTITY();
         END
-        IF @IDCategoriaCliente IS NULL SELECT TOP 1 @IDCategoriaCliente = ID FROM cat_CategoriaCliente WHERE Estado = 1;
+        IF @IDCategoriaCliente IS NULL SELECT TOP 1 @IDCategoriaCliente = ID FROM cat_CategoriaCliente WHERE Estado = 1 ORDER BY ID ASC;
 
         -- -------------------------------------------------------------
-        -- TIPO DE CLIENTE (cat_TipoCliente): SIEMPRE ES ID 1 (GENERAL)
+        -- 1.D TIPO DE CLIENTE (cat_TipoCliente): ID 1 (O PRIMER ACTIVO / AUTO-SEMILLA SI VACÍA)
         -- -------------------------------------------------------------
-        DECLARE @IDTipoCliente int = 1;
+        DECLARE @IDTipoCliente int;
+        SELECT TOP 1 @IDTipoCliente = ID FROM cat_TipoCliente WHERE ID = 1;
+        IF @IDTipoCliente IS NULL SELECT TOP 1 @IDTipoCliente = ID FROM cat_TipoCliente ORDER BY ID ASC;
+        IF @IDTipoCliente IS NULL
+        BEGIN
+            INSERT INTO cat_TipoCliente (Codigo, Descripcion) VALUES ('001', 'GENERAL');
+            SET @IDTipoCliente = SCOPE_IDENTITY();
+        END
 
-        -- RESOLVER / AUTO-CREAR TIPO DE NEGOCIO (cat_TipoNegocio)
+        -- 1.E RESOLVER / AUTO-CREAR TIPO DE NEGOCIO CON DESCRIPCIÓN REAL (cat_TipoNegocio)
         DECLARE @IDTipoNegocio int;
+        DECLARE @IDGiroExtra int = TRY_CAST(@CodigoTipoNegocio AS int);
+        DECLARE @DescGiroReal nvarchar(255) = NULLIF(LTRIM(RTRIM(@DescripcionTipoNegocio)), '');
+
         SELECT TOP 1 @IDTipoNegocio = ID 
         FROM cat_TipoNegocio 
-        WHERE IDExtra = TRY_CAST(@CodigoTipoNegocio AS int) 
+        WHERE (@IDGiroExtra IS NOT NULL AND IDExtra = @IDGiroExtra)
            OR Codigo = @CodigoTipoNegocio;
+
+        IF @IDTipoNegocio IS NOT NULL AND @DescGiroReal IS NOT NULL
+        BEGIN
+            UPDATE cat_TipoNegocio
+            SET Descripcion = @DescGiroReal,
+                IDExtra = ISNULL(IDExtra, @IDGiroExtra),
+                FechaModificacion = GETDATE()
+            WHERE ID = @IDTipoNegocio
+              AND (Descripcion LIKE 'GIRO %' OR Descripcion = '');
+        END
 
         IF @IDTipoNegocio IS NULL AND @CodigoTipoNegocio IS NOT NULL AND @CodigoTipoNegocio <> '0'
         BEGIN
+            DECLARE @CodGiroInsert nvarchar(50) = @CodigoTipoNegocio;
+            IF EXISTS (SELECT 1 FROM cat_TipoNegocio WHERE Codigo = @CodGiroInsert)
+                SET @CodGiroInsert = LEFT(CONCAT(@CodGiroInsert, '_', ISNULL(@IDGiroExtra, 1)), 50);
+
             INSERT INTO cat_TipoNegocio (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
-            VALUES (@CodigoTipoNegocio, 'GIRO ' + @CodigoTipoNegocio, 1, GETDATE(), GETDATE(), TRY_CAST(@CodigoTipoNegocio AS int));
+            VALUES (
+                @CodGiroInsert,
+                ISNULL(@DescGiroReal, 'GIRO ' + @CodigoTipoNegocio),
+                1, GETDATE(), GETDATE(), @IDGiroExtra
+            );
             SET @IDTipoNegocio = SCOPE_IDENTITY();
         END
-        IF @IDTipoNegocio IS NULL SELECT TOP 1 @IDTipoNegocio = ID FROM cat_TipoNegocio WHERE Estado = 1;
+        IF @IDTipoNegocio IS NULL SELECT TOP 1 @IDTipoNegocio = ID FROM cat_TipoNegocio WHERE Estado = 1 ORDER BY ID ASC;
 
+        -- 1.F TIPO DE DIRECCIÓN (cat_TipoDireccion)
         DECLARE @IDTipoDireccion int;
         SELECT TOP 1 @IDTipoDireccion = ID FROM cat_TipoDireccion WHERE Codigo = @CodigoTipoDireccion;
-        IF @IDTipoDireccion IS NULL SELECT TOP 1 @IDTipoDireccion = ID FROM cat_TipoDireccion WHERE Estado = 1;
+        IF @IDTipoDireccion IS NULL SELECT TOP 1 @IDTipoDireccion = ID FROM cat_TipoDireccion WHERE Estado = 1 ORDER BY ID ASC;
+        IF @IDTipoDireccion IS NULL
+        BEGIN
+            INSERT INTO cat_TipoDireccion (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion)
+            VALUES ('FIS', 'Fiscal / Principal', 1, GETDATE(), GETDATE());
+            SET @IDTipoDireccion = SCOPE_IDENTITY();
+        END
 
         -- -------------------------------------------------------------
         -- REGLA EMAIL (Cumplir estrictamente CHK_Cliente_Email: '%_@__%.__%')

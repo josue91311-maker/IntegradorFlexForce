@@ -204,16 +204,30 @@ AS
 BEGIN
     SET NOCOUNT ON;
     BEGIN TRY
-        -- 1. Resolver IDCanal
+        -- 1. Resolver IDCanal (si Observacion en FuerzaVentas venía vacía o vnd_Canal está vacía, auto-crear GENERAL)
         DECLARE @IDCanal int;
-        SELECT TOP 1 @IDCanal = ID FROM dbo.vnd_Canal WHERE Codigo = LTRIM(RTRIM(@CodigoCanalCalculado));
+        IF LTRIM(RTRIM(ISNULL(@CodigoCanalCalculado, ''))) <> ''
+            SELECT TOP 1 @IDCanal = ID FROM dbo.vnd_Canal WHERE Codigo = LTRIM(RTRIM(@CodigoCanalCalculado));
         IF @IDCanal IS NULL
             SELECT TOP 1 @IDCanal = ID FROM dbo.vnd_Canal WHERE Estado = 1 ORDER BY ID;
+        IF @IDCanal IS NULL
+        BEGIN
+            INSERT INTO dbo.vnd_Canal (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
+            VALUES ('GEN-CANAL', 'GENERAL', 1, GETDATE(), GETDATE(), NULL);
+            SET @IDCanal = SCOPE_IDENTITY();
+        END
 
-        -- 2. Resolver IDJefeVenta (default 1)
-        DECLARE @IDJefeVenta int = 1;
-        IF NOT EXISTS (SELECT 1 FROM dbo.vnd_JefeVenta WHERE ID = 1)
+        -- 2. Resolver IDJefeVenta (default 1 o auto-crear GENERAL si está vacía)
+        DECLARE @IDJefeVenta int;
+        SELECT TOP 1 @IDJefeVenta = ID FROM dbo.vnd_JefeVenta WHERE ID = 1;
+        IF @IDJefeVenta IS NULL
             SELECT TOP 1 @IDJefeVenta = ID FROM dbo.vnd_JefeVenta ORDER BY ID;
+        IF @IDJefeVenta IS NULL
+        BEGIN
+            INSERT INTO dbo.vnd_JefeVenta (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
+            VALUES ('GENJEFE', 'JEFATURA GENERAL', 1, GETDATE(), GETDATE(), NULL);
+            SET @IDJefeVenta = SCOPE_IDENTITY();
+        END
 
         -- 3. Upsert en vnd_FuerzaVenta
         DECLARE @IDFuerza int;
@@ -357,7 +371,7 @@ CREATE OR ALTER PROCEDURE dbo.usp_Sync_UpsertVendedorMaestro
     @NombreCompleto         nvarchar(200),
     @NombreCorto            nvarchar(100) = NULL,
     @DocumentoIdentidad     nvarchar(20) = NULL,
-    @IDTipoDocIdentidad     int = 19,
+    @IDTipoDocIdentidad     int = NULL,
     @FechaNacimiento        date = NULL,
     @Email                  nvarchar(150) = NULL,
     @Telefono               nvarchar(50) = NULL,
@@ -408,6 +422,27 @@ BEGIN
             SET @DocFinal = CONCAT('V', @ID_Vendedor_Origen);
         END
 
+        -- Resolver dinámicamente @IDTipoDocIdentidad en la BD Force actual (sin depender de ID=19)
+        DECLARE @IDTipoDocResuelto int = NULL;
+        IF @IDTipoDocIdentidad IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.cat_TipoDocIdentidad WHERE ID = @IDTipoDocIdentidad)
+            SET @IDTipoDocResuelto = @IDTipoDocIdentidad;
+
+        IF @IDTipoDocResuelto IS NULL
+        BEGIN
+            IF LEN(@DocFinal) = 11
+                SELECT TOP 1 @IDTipoDocResuelto = ID FROM dbo.cat_TipoDocIdentidad WHERE Codigo IN ('6', '06', 'RUC') OR Abreviacion = 'RUC' OR Descripcion LIKE '%RUC%' ORDER BY Estado DESC, ID ASC;
+            ELSE
+                SELECT TOP 1 @IDTipoDocResuelto = ID FROM dbo.cat_TipoDocIdentidad WHERE Codigo IN ('1', '01', 'DNI') OR Abreviacion = 'DNI' OR Descripcion LIKE '%DNI%' ORDER BY Estado DESC, ID ASC;
+        END
+        IF @IDTipoDocResuelto IS NULL
+            SELECT TOP 1 @IDTipoDocResuelto = ID FROM dbo.cat_TipoDocIdentidad WHERE Estado = 1 ORDER BY ID ASC;
+        IF @IDTipoDocResuelto IS NULL
+        BEGIN
+            INSERT INTO dbo.cat_TipoDocIdentidad (Codigo, Descripcion, Abreviacion, Estado, FechaCreacion, FechaModificacion)
+            VALUES ('1', 'Libreta Electoral DNI', 'DNI', 1, GETDATE(), GETDATE());
+            SET @IDTipoDocResuelto = SCOPE_IDENTITY();
+        END
+
         -- C. Insertar o Actualizar en vnd_Vendedor
         IF @IDVendedor IS NULL
         BEGIN
@@ -422,7 +457,7 @@ BEGIN
                 LEFT(LTRIM(RTRIM(ISNULL(@NombreCorto, @NombreCompleto))), 100),
                 1, -- Vendedor Estándar
                 @DocFinal,
-                ISNULL(@IDTipoDocIdentidad, 19),
+                @IDTipoDocResuelto,
                 @FechaNacimiento,
                 NULL,
                 NULLIF(@Telefono, ''),
@@ -445,7 +480,7 @@ BEGIN
                 NombreCompleto = LEFT(LTRIM(RTRIM(@NombreCompleto)), 200),
                 NombreCorto = LEFT(LTRIM(RTRIM(ISNULL(@NombreCorto, @NombreCompleto))), 100),
                 DocumentoIdentidad = @DocFinal,
-                IDTipoDocIdentidad = ISNULL(@IDTipoDocIdentidad, IDTipoDocIdentidad),
+                IDTipoDocIdentidad = ISNULL(@IDTipoDocResuelto, IDTipoDocIdentidad),
                 FechaNacimiento = CASE WHEN @FechaNacimiento IS NOT NULL THEN @FechaNacimiento ELSE FechaNacimiento END,
                 Telefono = CASE WHEN @Telefono IS NOT NULL THEN @Telefono ELSE Telefono END,
                 Email = CASE WHEN @Email IS NOT NULL THEN @Email ELSE Email END,
@@ -472,7 +507,7 @@ BEGIN
                 LEFT(LTRIM(RTRIM(@NombreCompleto)), 200),
                 LEFT(LTRIM(RTRIM(ISNULL(@NombreCorto, @NombreCompleto))), 200),
                 @DocFinal,
-                ISNULL(@IDTipoDocIdentidad, 19),
+                @IDTipoDocResuelto,
                 NULLIF(@Telefono, ''), NULLIF(@Email, ''), NULL,
                 @EstadoVendedor,
                 GETDATE(), GETDATE(), 0
@@ -484,7 +519,7 @@ BEGIN
             SET NombreCompleto = LEFT(LTRIM(RTRIM(@NombreCompleto)), 200),
                 NombreComercial = LEFT(LTRIM(RTRIM(ISNULL(@NombreCorto, @NombreCompleto))), 200),
                 DocIdentidad = @DocFinal,
-                IDTipoDocIdentidad = ISNULL(@IDTipoDocIdentidad, IDTipoDocIdentidad),
+                IDTipoDocIdentidad = ISNULL(@IDTipoDocResuelto, IDTipoDocIdentidad),
                 Telefono = CASE WHEN @Telefono IS NOT NULL THEN @Telefono ELSE Telefono END,
                 Email = CASE WHEN @Email IS NOT NULL THEN @Email ELSE Email END,
                 Estado = @EstadoVendedor,

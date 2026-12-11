@@ -122,11 +122,254 @@ namespace IntegradorFlexForce.Services
         }
 
         // =========================================================================
-        // 1. ESCANEAR Y COMPARAR DIFERENCIAS DE STOCK (SOLO LECTURA)
+        // 0. SINCRONIZAR ALMACENES Y SUCURSALES SECUNDARIOS (ERP -> FORCE inv_Almacen)
+        //    100% SOLO LECTURA (NOLOCK) EN 192.168.2.16 | ESCRIBE SOLO EN FORCE (192.168.2.93)
+        // =========================================================================
+        public async Task SincronizarAlmacenesSecundariosAsync(CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(_connectionStringAntiguo) || string.IsNullOrWhiteSpace(_connectionStringForce))
+                return;
+
+            try
+            {
+                using var connAntiguo = new SqlConnection(_connectionStringAntiguo);
+                using var connForce = new SqlConnection(_connectionStringForce);
+                await Task.WhenAll(connAntiguo.OpenAsync(ct), connForce.OpenAsync(ct));
+
+                // 1. Asegurar Sucursales referenciadas en dbo.cat_Sucursal
+                var sucsErp = new List<(int Pkid, string Codigo, string Nombre, bool Activo)>();
+                const string sqlSucErp = @"
+                    IF OBJECT_ID('dbo.Sucursal', 'U') IS NOT NULL
+                        SELECT PKID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Nombre, ''))), CAST(ISNULL(Activo, 1) AS bit)
+                        FROM dbo.Sucursal WITH (NOLOCK)
+                        WHERE PKID > 0;";
+                using (var cmdS = new SqlCommand(sqlSucErp, connAntiguo) { CommandTimeout = 60 })
+                using (var rs = await cmdS.ExecuteReaderAsync(ct))
+                {
+                    while (await rs.ReadAsync(ct))
+                        sucsErp.Add((rs.GetInt32(0), rs.GetString(1), rs.GetString(2), rs.GetBoolean(3)));
+                }
+
+                var sucForcePorExtra = new Dictionary<int, int>();
+                var sucForcePorCod = new Dictionary<string, (int Id, int? Extra)>(StringComparer.OrdinalIgnoreCase);
+
+                using (var cmdSf = new SqlCommand("SELECT ID, LTRIM(RTRIM(ISNULL(Codigo, ''))), IDExtra FROM dbo.cat_Sucursal WITH (NOLOCK);", connForce))
+                using (var rsf = await cmdSf.ExecuteReaderAsync(ct))
+                {
+                    while (await rsf.ReadAsync(ct))
+                    {
+                        int id = rsf.GetInt32(0);
+                        string cod = rsf.GetString(1);
+                        int? ex = rsf.IsDBNull(2) ? null : rsf.GetInt32(2);
+                        if (ex.HasValue) sucForcePorExtra[ex.Value] = id;
+                        if (!string.IsNullOrEmpty(cod)) sucForcePorCod[cod] = (id, ex);
+                    }
+                }
+
+                foreach (var s in sucsErp)
+                {
+                    if (sucForcePorExtra.ContainsKey(s.Pkid)) continue;
+
+                    string descS = string.IsNullOrWhiteSpace(s.Nombre) ? $"SUCURSAL {s.Pkid}" : s.Nombre;
+                    if (!string.IsNullOrEmpty(s.Codigo) && sucForcePorCod.TryGetValue(s.Codigo, out var byCod) && !byCod.Extra.HasValue)
+                    {
+                        using var cmdUpS = new SqlCommand("UPDATE dbo.cat_Sucursal SET IDExtra = @Ex, Descripcion = @D, Estado = @E, FechaModificacion = GETDATE() WHERE ID = @Id;", connForce);
+                        cmdUpS.Parameters.AddWithValue("@Ex", s.Pkid);
+                        cmdUpS.Parameters.AddWithValue("@D", descS);
+                        cmdUpS.Parameters.AddWithValue("@E", s.Activo);
+                        cmdUpS.Parameters.AddWithValue("@Id", byCod.Id);
+                        await cmdUpS.ExecuteNonQueryAsync(ct);
+                        sucForcePorExtra[s.Pkid] = byCod.Id;
+                        sucForcePorCod[s.Codigo] = (byCod.Id, s.Pkid);
+                    }
+                    else
+                    {
+                        string codIns = (!string.IsNullOrEmpty(s.Codigo) && !sucForcePorCod.ContainsKey(s.Codigo))
+                            ? s.Codigo
+                            : $"{s.Codigo}_{s.Pkid}";
+                        using var cmdInS = new SqlCommand(@"
+                            INSERT INTO dbo.cat_Sucursal (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
+                            OUTPUT INSERTED.ID
+                            VALUES (@C, @D, @E, GETDATE(), GETDATE(), @Ex);", connForce);
+                        cmdInS.Parameters.AddWithValue("@C", codIns.Length > 50 ? codIns[..50] : codIns);
+                        cmdInS.Parameters.AddWithValue("@D", descS.Length > 255 ? descS[..255] : descS);
+                        cmdInS.Parameters.AddWithValue("@E", s.Activo);
+                        cmdInS.Parameters.AddWithValue("@Ex", s.Pkid);
+                        int newId = Convert.ToInt32(await cmdInS.ExecuteScalarAsync(ct));
+                        sucForcePorExtra[s.Pkid] = newId;
+                        sucForcePorCod[codIns] = (newId, s.Pkid);
+                    }
+                }
+
+                int fallbackSucursalId = sucForcePorExtra.Values.FirstOrDefault();
+                if (fallbackSucursalId == 0 && sucForcePorCod.Count > 0)
+                    fallbackSucursalId = sucForcePorCod.Values.First().Id;
+
+                // 2. Sincronizar dbo.Almacen (ERP) -> dbo.inv_Almacen (Force) con mismo Código y Nombre real
+                var almsErp = new List<(int Pkid, int IdSucErp, bool EsTransito, string Codigo, string Nombre, string Direccion, bool Activo)>();
+                const string sqlAlmErp = @"
+                    IF OBJECT_ID('dbo.Almacen', 'U') IS NOT NULL
+                        SELECT PKID, ISNULL(IDSucursal, 0), CAST(ISNULL(EsTransito, 0) AS bit),
+                               LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Nombre, ''))),
+                               LTRIM(RTRIM(ISNULL(Direccion, ''))), CAST(ISNULL(Activo, 1) AS bit)
+                        FROM dbo.Almacen WITH (NOLOCK)
+                        WHERE PKID > 0;";
+                using (var cmdA = new SqlCommand(sqlAlmErp, connAntiguo) { CommandTimeout = 60 })
+                using (var ra = await cmdA.ExecuteReaderAsync(ct))
+                {
+                    while (await ra.ReadAsync(ct))
+                    {
+                        almsErp.Add((ra.GetInt32(0), ra.GetInt32(1), ra.GetBoolean(2), ra.GetString(3), ra.GetString(4), ra.GetString(5), ra.GetBoolean(6)));
+                    }
+                }
+
+                if (almsErp.Count == 0) return;
+
+                var colsAlmForce = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var cmdCols = new SqlCommand("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'inv_Almacen';", connForce))
+                using (var rc = await cmdCols.ExecuteReaderAsync(ct))
+                {
+                    while (await rc.ReadAsync(ct))
+                        colsAlmForce.Add(rc.GetString(0));
+                }
+
+                if (!colsAlmForce.Contains("Nombre") || !colsAlmForce.Contains("IDExtra"))
+                    return;
+
+                bool hasCodigo = colsAlmForce.Contains("Codigo");
+                bool hasIdSuc = colsAlmForce.Contains("IDSucursal");
+                bool hasDir = colsAlmForce.Contains("Direccion");
+                bool hasTrans = colsAlmForce.Contains("EsTransito");
+                bool hasEstado = colsAlmForce.Contains("Estado");
+                bool hasElim = colsAlmForce.Contains("Eliminado");
+                bool hasFecCre = colsAlmForce.Contains("FechaCreacion");
+                bool hasFecMod = colsAlmForce.Contains("FechaModificacion");
+
+                var almForcePorExtra = new Dictionary<int, (int Id, string Nombre, bool Estado)>();
+                var codigosAlmOcupados = new Dictionary<string, (int Id, int? Extra)>(StringComparer.OrdinalIgnoreCase);
+                var nombresAlmSinExtra = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+                string selAlm = $"SELECT ID, {(hasCodigo ? "LTRIM(RTRIM(ISNULL(Codigo, '')))" : "''")}, LTRIM(RTRIM(ISNULL(Nombre, ''))), {(hasEstado ? "CAST(ISNULL(Estado, 1) AS bit)" : "CAST(1 AS bit)")}, IDExtra FROM dbo.inv_Almacen WITH (NOLOCK);";
+                using (var cmdAf = new SqlCommand(selAlm, connForce))
+                using (var raf = await cmdAf.ExecuteReaderAsync(ct))
+                {
+                    while (await raf.ReadAsync(ct))
+                    {
+                        int id = raf.GetInt32(0);
+                        string cod = raf.GetString(1);
+                        string nom = raf.GetString(2);
+                        bool est = raf.GetBoolean(3);
+                        int? ex = raf.IsDBNull(4) ? null : raf.GetInt32(4);
+
+                        if (ex.HasValue)
+                            almForcePorExtra[ex.Value] = (id, nom, est);
+                        else if (!string.IsNullOrEmpty(nom) && !nombresAlmSinExtra.ContainsKey(nom))
+                            nombresAlmSinExtra[nom] = id;
+
+                        if (!string.IsNullOrEmpty(cod))
+                            codigosAlmOcupados[cod] = (id, ex);
+                    }
+                }
+
+                foreach (var a in almsErp)
+                {
+                    string nomReal = string.IsNullOrWhiteSpace(a.Nombre) ? $"ALMACEN {a.Pkid}" : a.Nombre;
+                    int idSucForce = sucForcePorExtra.TryGetValue(a.IdSucErp, out int sId) ? sId : fallbackSucursalId;
+
+                    if (almForcePorExtra.TryGetValue(a.Pkid, out var exA))
+                    {
+                        if (!string.Equals(exA.Nombre, nomReal, StringComparison.Ordinal) || exA.Estado != a.Activo)
+                        {
+                            var sets = new List<string> { "Nombre = @N" };
+                            if (hasEstado) sets.Add("Estado = @E");
+                            if (hasDir) sets.Add("Direccion = @Dir");
+                            if (hasTrans) sets.Add("EsTransito = @Tr");
+                            if (hasIdSuc && idSucForce > 0) sets.Add("IDSucursal = @Suc");
+                            if (hasFecMod) sets.Add("FechaModificacion = GETDATE()");
+
+                            using var cmdUpA = new SqlCommand($"UPDATE dbo.inv_Almacen SET {string.Join(", ", sets)} WHERE ID = @Id;", connForce);
+                            cmdUpA.Parameters.AddWithValue("@N", nomReal);
+                            if (hasEstado) cmdUpA.Parameters.AddWithValue("@E", a.Activo);
+                            if (hasDir) cmdUpA.Parameters.AddWithValue("@Dir", a.Direccion);
+                            if (hasTrans) cmdUpA.Parameters.AddWithValue("@Tr", a.EsTransito);
+                            if (hasIdSuc && idSucForce > 0) cmdUpA.Parameters.AddWithValue("@Suc", idSucForce);
+                            cmdUpA.Parameters.AddWithValue("@Id", exA.Id);
+                            await cmdUpA.ExecuteNonQueryAsync(ct);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(a.Codigo) && codigosAlmOcupados.TryGetValue(a.Codigo, out var byCodA) && !byCodA.Extra.HasValue)
+                    {
+                        var sets = new List<string> { "IDExtra = @Ex", "Nombre = @N" };
+                        if (hasEstado) sets.Add("Estado = @E");
+                        if (hasFecMod) sets.Add("FechaModificacion = GETDATE()");
+                        using var cmdLnk = new SqlCommand($"UPDATE dbo.inv_Almacen SET {string.Join(", ", sets)} WHERE ID = @Id;", connForce);
+                        cmdLnk.Parameters.AddWithValue("@Ex", a.Pkid);
+                        cmdLnk.Parameters.AddWithValue("@N", nomReal);
+                        if (hasEstado) cmdLnk.Parameters.AddWithValue("@E", a.Activo);
+                        cmdLnk.Parameters.AddWithValue("@Id", byCodA.Id);
+                        await cmdLnk.ExecuteNonQueryAsync(ct);
+                        codigosAlmOcupados[a.Codigo] = (byCodA.Id, a.Pkid);
+                        almForcePorExtra[a.Pkid] = (byCodA.Id, nomReal, a.Activo);
+                    }
+                    else if (nombresAlmSinExtra.TryGetValue(nomReal, out int idByName))
+                    {
+                        var sets = new List<string> { "IDExtra = @Ex" };
+                        if (hasEstado) sets.Add("Estado = @E");
+                        if (hasFecMod) sets.Add("FechaModificacion = GETDATE()");
+                        using var cmdLnkN = new SqlCommand($"UPDATE dbo.inv_Almacen SET {string.Join(", ", sets)} WHERE ID = @Id;", connForce);
+                        cmdLnkN.Parameters.AddWithValue("@Ex", a.Pkid);
+                        if (hasEstado) cmdLnkN.Parameters.AddWithValue("@E", a.Activo);
+                        cmdLnkN.Parameters.AddWithValue("@Id", idByName);
+                        await cmdLnkN.ExecuteNonQueryAsync(ct);
+                        nombresAlmSinExtra.Remove(nomReal);
+                        almForcePorExtra[a.Pkid] = (idByName, nomReal, a.Activo);
+                    }
+                    else
+                    {
+                        // Si el código ya está ocupado por otro almacén (ej. dos almacenes con Codigo='0003' en VegaAllnes), sufijar PKID
+                        string codAlmFinal = (!string.IsNullOrEmpty(a.Codigo) && !codigosAlmOcupados.ContainsKey(a.Codigo))
+                            ? a.Codigo
+                            : (string.IsNullOrEmpty(a.Codigo) ? $"ALM-{a.Pkid}" : $"{a.Codigo}-{a.Pkid}");
+
+                        var cols = new List<string> { "Nombre", "IDExtra" };
+                        var vals = new List<string> { "@N", "@Ex" };
+                        if (hasCodigo) { cols.Add("Codigo"); vals.Add("@C"); }
+                        if (hasIdSuc && idSucForce > 0) { cols.Add("IDSucursal"); vals.Add("@Suc"); }
+                        if (hasDir) { cols.Add("Direccion"); vals.Add("@Dir"); }
+                        if (hasTrans) { cols.Add("EsTransito"); vals.Add("@Tr"); }
+                        if (hasEstado) { cols.Add("Estado"); vals.Add("@E"); }
+                        if (hasElim) { cols.Add("Eliminado"); vals.Add("0"); }
+                        if (hasFecCre) { cols.Add("FechaCreacion"); vals.Add("GETDATE()"); }
+                        if (hasFecMod) { cols.Add("FechaModificacion"); vals.Add("GETDATE()"); }
+
+                        using var cmdInsA = new SqlCommand($"INSERT INTO dbo.inv_Almacen ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)});", connForce);
+                        cmdInsA.Parameters.AddWithValue("@N", nomReal.Length > 150 ? nomReal[..150] : nomReal);
+                        cmdInsA.Parameters.AddWithValue("@Ex", a.Pkid);
+                        if (hasCodigo) cmdInsA.Parameters.AddWithValue("@C", codAlmFinal.Length > 50 ? codAlmFinal[..50] : codAlmFinal);
+                        if (hasIdSuc && idSucForce > 0) cmdInsA.Parameters.AddWithValue("@Suc", idSucForce);
+                        if (hasDir) cmdInsA.Parameters.AddWithValue("@Dir", a.Direccion.Length > 250 ? a.Direccion[..250] : a.Direccion);
+                        if (hasTrans) cmdInsA.Parameters.AddWithValue("@Tr", a.EsTransito);
+                        if (hasEstado) cmdInsA.Parameters.AddWithValue("@E", a.Activo);
+                        await cmdInsA.ExecuteNonQueryAsync(ct);
+
+                        codigosAlmOcupados[codAlmFinal] = (0, a.Pkid);
+                        almForcePorExtra[a.Pkid] = (0, nomReal, a.Activo);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Advertencia al sincronizar almacenes secundarios (dbo.Almacen -> dbo.inv_Almacen): {Msg}", ex.Message);
+            }
+        }
+
+        // =========================================================================
+        // 1. ESCANEAR Y COMPARAR DIFERENCIAS DE STOCK (SOLO LECTURA EN ORIGEN)
         // =========================================================================
         public async Task<SyncPreviewDto> AnalizarCambiosPendientesAsync(CancellationToken ct = default)
         {
             await AsegurarEsquemaBDForceAsync(ct);
+            await SincronizarAlmacenesSecundariosAsync(ct);
             var sw = Stopwatch.StartNew();
             var preview = new SyncPreviewDto { FechaAnalisis = DateTime.Now };
 
@@ -347,6 +590,7 @@ namespace IntegradorFlexForce.Services
             try
             {
                 await AsegurarEsquemaBDForceAsync(ct);
+                await SincronizarAlmacenesSecundariosAsync(ct);
 
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);

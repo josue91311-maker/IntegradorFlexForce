@@ -150,8 +150,11 @@ namespace IntegradorFlexForce.Models
         public string ApellidoPaterno { get; set; } = "";
         public string ApellidoMaterno { get; set; } = "";
         public string CodigoCategoriaCliente { get; set; } = "CAT_A";
+        public string CodigoRealCategoriaCliente { get; set; } = "";
+        public string DescripcionCategoriaCliente { get; set; } = "";
         public string CodigoTipoCliente { get; set; } = "GENERAL";
         public string CodigoTipoNegocio { get; set; } = "0";
+        public string DescripcionTipoNegocio { get; set; } = "";
         public string? Email { get; set; }
         public string Telefono { get; set; } = "";
         public string Contacto { get; set; } = "";

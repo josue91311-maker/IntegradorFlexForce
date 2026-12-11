@@ -68,6 +68,7 @@ namespace IntegradorFlexForce.Services
                     "09_SP_Upsert_Cliente_Credito_Catalogo.sql", 
                     "10_SP_Upsert_Producto_Force.sql", 
                     "11_SP_Upsert_Vendedor_Force.sql",
+                    "13_Sincronizar_Caracteristicas_Clientes.sql",
                     "14_SP_Sincronizar_Cartera_Rutas_Masivo.sql"
                 };
                 foreach (var fileName in scripts)
@@ -203,6 +204,27 @@ namespace IntegradorFlexForce.Services
                         END;
                     END;
 
+                    -- Alinear retroactivamente cat_TipoPersona (1=NAT, 2=JUR) en cli_Cliente según RUC 20... (11 dígitos) vs Natural
+                    DECLARE @IDTpNat int, @IDTpJur int;
+                    SELECT TOP 1 @IDTpNat = ID FROM dbo.cat_TipoPersona WHERE Codigo = 'NAT' OR Descripcion LIKE '%Natural%' ORDER BY Estado DESC, ID ASC;
+                    SELECT TOP 1 @IDTpJur = ID FROM dbo.cat_TipoPersona WHERE Codigo = 'JUR' OR Descripcion LIKE '%Jur%dica%' ORDER BY Estado DESC, ID ASC;
+
+                    IF @IDTpNat IS NOT NULL AND @IDTpJur IS NOT NULL
+                    BEGIN
+                        UPDATE c
+                        SET c.IDTipoPersona = CASE
+                            WHEN LEN(LTRIM(RTRIM(ISNULL(c.DocIdentidad, '')))) = 11 AND LEFT(LTRIM(RTRIM(ISNULL(c.DocIdentidad, ''))), 2) = '20'
+                            THEN @IDTpJur
+                            ELSE @IDTpNat
+                        END
+                        FROM dbo.cli_Cliente c
+                        WHERE ISNULL(c.IDTipoPersona, 0) <> CASE
+                            WHEN LEN(LTRIM(RTRIM(ISNULL(c.DocIdentidad, '')))) = 11 AND LEFT(LTRIM(RTRIM(ISNULL(c.DocIdentidad, ''))), 2) = '20'
+                            THEN @IDTpJur
+                            ELSE @IDTpNat
+                        END;
+                    END;
+
                     -- Alinear retroactivamente per_Persona para proveedores existentes de prd_Proveedor que falten
                     INSERT INTO dbo.per_Persona (
                         TipoEntidad, IDCliente, IDProveedor, IDVendedor,
@@ -252,11 +274,299 @@ namespace IntegradorFlexForce.Services
         }
 
         // =========================================================================
+        // 0. SINCRONIZACIÓN AUTOMÁTICA DE MAESTROS SECUNDARIOS DE CLIENTES (ERP -> FORCE)
+        //    100% SOLO LECTURA (NOLOCK) EN 192.168.2.16 | ESCRIBE SOLO EN FORCE (192.168.2.93)
+        // =========================================================================
+        public async Task SincronizarMaestrosSecundariosClientesAsync(CancellationToken ct = default)
+        {
+            try
+            {
+                using var connAntiguo = CrearConexionAntiguo();
+                using var connForce = CrearConexionForce();
+                await Task.WhenAll(connAntiguo.OpenAsync(ct), connForce.OpenAsync(ct));
+
+                // -----------------------------------------------------------------
+                // A. CATEGORÍA DE CLIENTE: dbo.CategoriaCliente (ERP) -> dbo.cat_CategoriaCliente (Force)
+                //    Mantiene mismo Código (o CONCAT(Codigo, PKID) si colisiona UNIQUE) y Descripción real
+                // -----------------------------------------------------------------
+                var catsErp = new List<(int Pkid, string Codigo, string Descripcion, bool Activo)>();
+                const string sqlCatErp = @"
+                    IF OBJECT_ID('dbo.CategoriaCliente', 'U') IS NOT NULL
+                        SELECT PKID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, ''))), CAST(ISNULL(Activo, 1) AS bit)
+                        FROM dbo.CategoriaCliente WITH (NOLOCK)
+                        WHERE PKID > 0;";
+                using (var cmd = new SqlCommand(sqlCatErp, connAntiguo) { CommandTimeout = 60 })
+                using (var r = await cmd.ExecuteReaderAsync(ct))
+                {
+                    while (await r.ReadAsync(ct))
+                    {
+                        catsErp.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetBoolean(3)));
+                    }
+                }
+
+                if (catsErp.Count > 0)
+                {
+                    var catForcePorExtra = new Dictionary<int, (int Id, string Codigo, string Descripcion, bool Estado)>();
+                    var codigosCatOcupados = new Dictionary<string, (int Id, int? IdExtra)>(StringComparer.OrdinalIgnoreCase);
+
+                    using (var cmdF = new SqlCommand("SELECT ID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, ''))), CAST(ISNULL(Estado, 1) AS bit), IDExtra FROM dbo.cat_CategoriaCliente WITH (NOLOCK);", connForce))
+                    using (var rf = await cmdF.ExecuteReaderAsync(ct))
+                    {
+                        while (await rf.ReadAsync(ct))
+                        {
+                            int id = rf.GetInt32(0);
+                            string cod = rf.GetString(1);
+                            string desc = rf.GetString(2);
+                            bool est = rf.GetBoolean(3);
+                            int? extra = rf.IsDBNull(4) ? null : rf.GetInt32(4);
+                            if (extra.HasValue)
+                                catForcePorExtra[extra.Value] = (id, cod, desc, est);
+                            if (!string.IsNullOrEmpty(cod))
+                                codigosCatOcupados[cod] = (id, extra);
+                        }
+                    }
+
+                    foreach (var src in catsErp)
+                    {
+                        string descReal = string.IsNullOrWhiteSpace(src.Descripcion) ? $"CATEGORIA {src.Pkid}" : src.Descripcion;
+                        string codConcat = $"{src.Codigo}{src.Pkid}";
+
+                        if (catForcePorExtra.TryGetValue(src.Pkid, out var ex))
+                        {
+                            if (!string.Equals(ex.Descripcion, descReal, StringComparison.Ordinal) || ex.Estado != src.Activo)
+                            {
+                                using var cmdUp = new SqlCommand(
+                                    "UPDATE dbo.cat_CategoriaCliente SET Descripcion = @D, Estado = @E, FechaModificacion = GETDATE() WHERE ID = @Id;", connForce);
+                                cmdUp.Parameters.AddWithValue("@D", descReal);
+                                cmdUp.Parameters.AddWithValue("@E", src.Activo);
+                                cmdUp.Parameters.AddWithValue("@Id", ex.Id);
+                                await cmdUp.ExecuteNonQueryAsync(ct);
+                            }
+                        }
+                        else if (!string.IsNullOrEmpty(src.Codigo) && codigosCatOcupados.TryGetValue(src.Codigo, out var byCod) && !byCod.IdExtra.HasValue)
+                        {
+                            using var cmdLink = new SqlCommand(
+                                "UPDATE dbo.cat_CategoriaCliente SET IDExtra = @Ex, Descripcion = @D, Estado = @E, FechaModificacion = GETDATE() WHERE ID = @Id;", connForce);
+                            cmdLink.Parameters.AddWithValue("@Ex", src.Pkid);
+                            cmdLink.Parameters.AddWithValue("@D", descReal);
+                            cmdLink.Parameters.AddWithValue("@E", src.Activo);
+                            cmdLink.Parameters.AddWithValue("@Id", byCod.Id);
+                            await cmdLink.ExecuteNonQueryAsync(ct);
+                            codigosCatOcupados[src.Codigo] = (byCod.Id, src.Pkid);
+                        }
+                        else if (codigosCatOcupados.TryGetValue(codConcat, out var byConcat) && !byConcat.IdExtra.HasValue)
+                        {
+                            using var cmdLink2 = new SqlCommand(
+                                "UPDATE dbo.cat_CategoriaCliente SET IDExtra = @Ex, Descripcion = @D, Estado = @E, FechaModificacion = GETDATE() WHERE ID = @Id;", connForce);
+                            cmdLink2.Parameters.AddWithValue("@Ex", src.Pkid);
+                            cmdLink2.Parameters.AddWithValue("@D", descReal);
+                            cmdLink2.Parameters.AddWithValue("@E", src.Activo);
+                            cmdLink2.Parameters.AddWithValue("@Id", byConcat.Id);
+                            await cmdLink2.ExecuteNonQueryAsync(ct);
+                            codigosCatOcupados[codConcat] = (byConcat.Id, src.Pkid);
+                        }
+                        else
+                        {
+                            string codFinal = (!string.IsNullOrEmpty(src.Codigo) && !codigosCatOcupados.ContainsKey(src.Codigo))
+                                ? src.Codigo
+                                : codConcat;
+                            if (string.IsNullOrEmpty(codFinal) || codigosCatOcupados.ContainsKey(codFinal))
+                                codFinal = $"CAT_{src.Pkid}";
+
+                            using var cmdIns = new SqlCommand(@"
+                                INSERT INTO dbo.cat_CategoriaCliente (Codigo, Descripcion, Estado, FechaCreacion, FechaModificacion, IDExtra)
+                                VALUES (@C, @D, @E, GETDATE(), GETDATE(), @Ex);", connForce);
+                            cmdIns.Parameters.AddWithValue("@C", codFinal.Length > 50 ? codFinal[..50] : codFinal);
+                            cmdIns.Parameters.AddWithValue("@D", descReal.Length > 255 ? descReal[..255] : descReal);
+                            cmdIns.Parameters.AddWithValue("@E", src.Activo);
+                            cmdIns.Parameters.AddWithValue("@Ex", src.Pkid);
+                            await cmdIns.ExecuteNonQueryAsync(ct);
+                            codigosCatOcupados[codFinal] = (0, src.Pkid);
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // B. TIPO DE CLIENTE: dbo.TipoCliente (ERP) -> dbo.cat_TipoCliente (Force)
+                //    Inspecciona columnas dinámicamente para soportar cualquier esquema de Force
+                // -----------------------------------------------------------------
+                var tiposErp = new List<(int Pkid, string Codigo, string Descripcion)>();
+                const string sqlTipoErp = @"
+                    IF OBJECT_ID('dbo.TipoCliente', 'U') IS NOT NULL
+                        SELECT PKID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, '')))
+                        FROM dbo.TipoCliente WITH (NOLOCK)
+                        WHERE PKID > 0;";
+                using (var cmd = new SqlCommand(sqlTipoErp, connAntiguo) { CommandTimeout = 60 })
+                using (var r = await cmd.ExecuteReaderAsync(ct))
+                {
+                    while (await r.ReadAsync(ct))
+                    {
+                        tiposErp.Add((r.GetInt32(0), r.GetString(1), r.GetString(2)));
+                    }
+                }
+
+                if (tiposErp.Count > 0)
+                {
+                    var colsTipoForce = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using (var cmdCols = new SqlCommand("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'cat_TipoCliente';", connForce))
+                    using (var rc = await cmdCols.ExecuteReaderAsync(ct))
+                    {
+                        while (await rc.ReadAsync(ct))
+                            colsTipoForce.Add(rc.GetString(0));
+                    }
+
+                    if (colsTipoForce.Contains("Codigo") && colsTipoForce.Contains("Descripcion"))
+                    {
+                        bool hasIdExtra = colsTipoForce.Contains("IDExtra");
+                        bool hasEstado = colsTipoForce.Contains("Estado");
+                        bool hasFecMod = colsTipoForce.Contains("FechaModificacion");
+                        bool hasFecCre = colsTipoForce.Contains("FechaCreacion");
+
+                        var forceTiposByCode = new Dictionary<string, (int Id, string Desc)>(StringComparer.OrdinalIgnoreCase);
+                        var forceTiposByExtra = new Dictionary<int, (int Id, string Desc)>();
+
+                        string selTipo = hasIdExtra
+                            ? "SELECT ID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, ''))), IDExtra FROM dbo.cat_TipoCliente WITH (NOLOCK);"
+                            : "SELECT ID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, ''))) FROM dbo.cat_TipoCliente WITH (NOLOCK);";
+                        using (var cmdTf = new SqlCommand(selTipo, connForce))
+                        using (var rtf = await cmdTf.ExecuteReaderAsync(ct))
+                        {
+                            while (await rtf.ReadAsync(ct))
+                            {
+                                int id = rtf.GetInt32(0);
+                                string cod = rtf.GetString(1);
+                                string desc = rtf.GetString(2);
+                                if (!string.IsNullOrEmpty(cod))
+                                    forceTiposByCode[cod] = (id, desc);
+                                if (hasIdExtra && !rtf.IsDBNull(3))
+                                    forceTiposByExtra[rtf.GetInt32(3)] = (id, desc);
+                            }
+                        }
+
+                        foreach (var t in tiposErp)
+                        {
+                            string cod = string.IsNullOrWhiteSpace(t.Codigo) ? t.Pkid.ToString() : t.Codigo;
+                            string desc = string.IsNullOrWhiteSpace(t.Descripcion) ? $"TIPO {cod}" : t.Descripcion;
+
+                            if ((hasIdExtra && forceTiposByExtra.TryGetValue(t.Pkid, out var exT)) || forceTiposByCode.TryGetValue(cod, out exT))
+                            {
+                                // No pisar el registro ID = 1 si fue configurado como GENERAL en Force, salvo actualizar otros códigos si cambió su descripción
+                                if (exT.Id != 1 && !string.Equals(exT.Desc, desc, StringComparison.Ordinal))
+                                {
+                                    string upd = $"UPDATE dbo.cat_TipoCliente SET Descripcion = @D{(hasFecMod ? ", FechaModificacion = GETDATE()" : "")} WHERE ID = @Id;";
+                                    using var cmdU = new SqlCommand(upd, connForce);
+                                    cmdU.Parameters.AddWithValue("@D", desc);
+                                    cmdU.Parameters.AddWithValue("@Id", exT.Id);
+                                    await cmdU.ExecuteNonQueryAsync(ct);
+                                }
+                            }
+                            else
+                            {
+                                var cols = new List<string> { "Codigo", "Descripcion" };
+                                var vals = new List<string> { "@C", "@D" };
+                                if (hasEstado) { cols.Add("Estado"); vals.Add("1"); }
+                                if (hasFecCre) { cols.Add("FechaCreacion"); vals.Add("GETDATE()"); }
+                                if (hasFecMod) { cols.Add("FechaModificacion"); vals.Add("GETDATE()"); }
+                                if (hasIdExtra) { cols.Add("IDExtra"); vals.Add("@Ex"); }
+
+                                string ins = $"INSERT INTO dbo.cat_TipoCliente ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)});";
+                                using var cmdI = new SqlCommand(ins, connForce);
+                                cmdI.Parameters.AddWithValue("@C", cod.Length > 50 ? cod[..50] : cod);
+                                cmdI.Parameters.AddWithValue("@D", desc.Length > 255 ? desc[..255] : desc);
+                                if (hasIdExtra) cmdI.Parameters.AddWithValue("@Ex", t.Pkid);
+                                await cmdI.ExecuteNonQueryAsync(ct);
+                                forceTiposByCode[cod] = (0, desc);
+                            }
+                        }
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // C. TIPO DOC IDENTIDAD: dbo.TipoDocIdentidad (ERP) -> dbo.cat_TipoDocIdentidad (Force)
+                //    Solo inserta códigos faltantes (DNI=1, RUC=6, CE=4, PAS=7, etc.) sin alterar IDs existentes
+                // -----------------------------------------------------------------
+                var docsErp = new List<(int Pkid, string Codigo, string Descripcion, string Abreviacion)>();
+                const string sqlDocErp = @"
+                    IF OBJECT_ID('dbo.TipoDocIdentidad', 'U') IS NOT NULL
+                        SELECT PKID, LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Descripcion, ''))), LTRIM(RTRIM(ISNULL(Abreviacion, '')))
+                        FROM dbo.TipoDocIdentidad WITH (NOLOCK)
+                        WHERE LTRIM(RTRIM(ISNULL(Codigo, ''))) <> '';";
+                using (var cmd = new SqlCommand(sqlDocErp, connAntiguo) { CommandTimeout = 60 })
+                using (var r = await cmd.ExecuteReaderAsync(ct))
+                {
+                    while (await r.ReadAsync(ct))
+                        docsErp.Add((r.GetInt32(0), r.GetString(1), r.GetString(2), r.GetString(3)));
+                }
+
+                if (docsErp.Count > 0)
+                {
+                    var colsDocForce = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using (var cmdCols = new SqlCommand("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'cat_TipoDocIdentidad';", connForce))
+                    using (var rc = await cmdCols.ExecuteReaderAsync(ct))
+                    {
+                        while (await rc.ReadAsync(ct))
+                            colsDocForce.Add(rc.GetString(0));
+                    }
+
+                    if (colsDocForce.Contains("Codigo") && colsDocForce.Contains("Descripcion"))
+                    {
+                        var codsExistentes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var abrevsExistentes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        bool hasAbrev = colsDocForce.Contains("Abreviacion");
+
+                        string selDoc = hasAbrev
+                            ? "SELECT LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Abreviacion, ''))) FROM dbo.cat_TipoDocIdentidad WITH (NOLOCK);"
+                            : "SELECT LTRIM(RTRIM(ISNULL(Codigo, ''))), '' FROM dbo.cat_TipoDocIdentidad WITH (NOLOCK);";
+                        using (var cmdDf = new SqlCommand(selDoc, connForce))
+                        using (var rdf = await cmdDf.ExecuteReaderAsync(ct))
+                        {
+                            while (await rdf.ReadAsync(ct))
+                            {
+                                string c = rdf.GetString(0);
+                                string a = rdf.GetString(1);
+                                if (!string.IsNullOrEmpty(c)) codsExistentes.Add(c);
+                                if (!string.IsNullOrEmpty(a)) abrevsExistentes.Add(a);
+                            }
+                        }
+
+                        foreach (var d in docsErp)
+                        {
+                            if (codsExistentes.Contains(d.Codigo) || (!string.IsNullOrEmpty(d.Abreviacion) && abrevsExistentes.Contains(d.Abreviacion)))
+                                continue;
+
+                            var cols = new List<string> { "Codigo", "Descripcion" };
+                            var vals = new List<string> { "@C", "@D" };
+                            if (hasAbrev) { cols.Add("Abreviacion"); vals.Add("@A"); }
+                            if (colsDocForce.Contains("Estado")) { cols.Add("Estado"); vals.Add("1"); }
+                            if (colsDocForce.Contains("FechaCreacion")) { cols.Add("FechaCreacion"); vals.Add("GETDATE()"); }
+                            if (colsDocForce.Contains("FechaModificacion")) { cols.Add("FechaModificacion"); vals.Add("GETDATE()"); }
+                            if (colsDocForce.Contains("IDExtra")) { cols.Add("IDExtra"); vals.Add("@Ex"); }
+
+                            string ins = $"INSERT INTO dbo.cat_TipoDocIdentidad ({string.Join(", ", cols)}) VALUES ({string.Join(", ", vals)});";
+                            using var cmdInsD = new SqlCommand(ins, connForce);
+                            cmdInsD.Parameters.AddWithValue("@C", d.Codigo);
+                            cmdInsD.Parameters.AddWithValue("@D", string.IsNullOrWhiteSpace(d.Descripcion) ? d.Codigo : d.Descripcion);
+                            if (hasAbrev) cmdInsD.Parameters.AddWithValue("@A", d.Abreviacion);
+                            if (colsDocForce.Contains("IDExtra")) cmdInsD.Parameters.AddWithValue("@Ex", d.Pkid);
+                            await cmdInsD.ExecuteNonQueryAsync(ct);
+                            codsExistentes.Add(d.Codigo);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Advertencia al sincronizar maestros secundarios de clientes en {ForceDb}: {Msg}", _forceDbName, ex.Message);
+            }
+        }
+
+        // =========================================================================
         // 1. AUDITORÍA Y COMPARACIÓN DIRECTA TABLA POR TABLA (EJECUCIÓN EN PARALELO)
         // =========================================================================
         public async Task<SyncPreviewDto> AnalizarCambiosPendientesAsync(CancellationToken ct = default)
         {
             await AsegurarEsquemaBDForceAsync(ct);
+            await SincronizarMaestrosSecundariosClientesAsync(ct);
 
             var sw = Stopwatch.StartNew();
             var preview = new SyncPreviewDto();
@@ -2109,35 +2419,94 @@ namespace IntegradorFlexForce.Services
             await conn.OpenAsync(ct);
 
             var inClause = string.Join(",", ids);
+            // Extracción 100% directa con NOLOCK (sin requerir vistas creadas en 192.168.2.16)
             var sql = $@"
-                SELECT v.*,
-                       LTRIM(RTRIM(ISNULL(cl.Campo1, ''))) AS Campo1,
-                       LTRIM(RTRIM(ISNULL(cl.Campo2, ''))) AS Campo2,
-                       LTRIM(RTRIM(ISNULL(cl.Campo3, ''))) AS Campo3,
-                       LTRIM(RTRIM(ISNULL(cl.Campo4, ''))) AS Campo4,
-                       ISNULL(cl.IDCaracteristica1, 0) AS C1, ISNULL(cl.IDCaracteristica2, 0) AS C2,
-                       ISNULL(cl.IDCaracteristica3, 0) AS C3, ISNULL(cl.IDCaracteristica4, 0) AS C4,
-                       ISNULL(cl.IDCaracteristica5, 0) AS C5, ISNULL(cl.IDCaracteristica6, 0) AS C6,
-                       ISNULL(cl.IDCaracteristica7, 0) AS C7, ISNULL(cl.IDCaracteristica8, 0) AS C8,
-                       ISNULL(cl.IDCaracteristica9, 0) AS C9, ISNULL(cl.IDCaracteristica10, 0) AS C10,
-                       ISNULL(cl.IDCaracteristica11, 0) AS C11, ISNULL(cl.IDCaracteristica12, 0) AS C12,
-                       ISNULL(cl.IDCaracteristica13, 0) AS C13, ISNULL(cl.IDCaracteristica14, 0) AS C14,
-                       ISNULL(cl.IDCaracteristica15, 0) AS C15, ISNULL(cl.IDCaracteristica16, 0) AS C16,
-                       ISNULL(cl.IDCaracteristica17, 0) AS C17, ISNULL(cl.IDCaracteristica18, 0) AS C18,
-                       ISNULL(cl.IDCaracteristica19, 0) AS C19, ISNULL(cl.IDCaracteristica20, 0) AS C20,
-                       ISNULL(cl.IDCaracteristica21, 0) AS C21, ISNULL(cl.IDCaracteristica22, 0) AS C22,
-                       ISNULL(cl.IDCaracteristica23, 0) AS C23, ISNULL(cl.IDCaracteristica24, 0) AS C24,
-                       ISNULL(cl.IDCaracteristica25, 0) AS C25, ISNULL(cl.IDCaracteristica26, 0) AS C26,
-                       ISNULL(cl.IDCaracteristica27, 0) AS C27, ISNULL(cl.IDCaracteristica28, 0) AS C28,
-                       ISNULL(cl.IDCaracteristica29, 0) AS C29, ISNULL(cl.IDCaracteristica30, 0) AS C30,
-                       ISNULL(cl.IDCaracteristica31, 0) AS C31, ISNULL(cl.IDCaracteristica32, 0) AS C32,
-                       ISNULL(cl.IDCaracteristica33, 0) AS C33, ISNULL(cl.IDCaracteristica34, 0) AS C34,
-                       ISNULL(cl.IDCaracteristica35, 0) AS C35, ISNULL(cl.IDCaracteristica36, 0) AS C36,
-                       ISNULL(cl.IDCaracteristica37, 0) AS C37, ISNULL(cl.IDCaracteristica38, 0) AS C38,
-                       ISNULL(cl.IDCaracteristica39, 0) AS C39, ISNULL(cl.IDCaracteristica40, 0) AS C40
-                FROM dbo.v_Extraccion_Clientes_Force v WITH (NOLOCK)
-                LEFT JOIN dbo.Cliente cl WITH (NOLOCK) ON cl.PKID = v.ID_Cliente
-                WHERE v.ID_Cliente IN ({inClause});";
+                SELECT 
+                    cl.PKID AS ID_Cliente,
+                    LTRIM(RTRIM(ISNULL(pp.Codigo, ''))) AS CodigoCliente,
+                    CASE 
+                        WHEN LEN(LTRIM(RTRIM(ISNULL(pp.DocIdentidad, '')))) = 11 
+                         AND LEFT(LTRIM(RTRIM(ISNULL(pp.DocIdentidad, ''))), 2) = '20'
+                        THEN 'JUR'
+                        ELSE 'NAT'
+                    END AS TipoPersona,
+                    CASE 
+                        WHEN LEN(LTRIM(RTRIM(ISNULL(pp.DocIdentidad, '')))) = 11 THEN '6'
+                        WHEN LEN(LTRIM(RTRIM(ISNULL(pp.DocIdentidad, '')))) = 8  THEN '1'
+                        ELSE '4'
+                    END AS TipoDocIdentidad,
+                    LTRIM(RTRIM(ISNULL(pp.DocIdentidad, ''))) AS DocIdentidad,
+                    LTRIM(RTRIM(ISNULL(pp.Nombre, ''))) AS NombreCompleto,
+                    LTRIM(RTRIM(ISNULL(pp.Nombre, ''))) AS NombreComercial,
+                    LTRIM(RTRIM(ISNULL(pp.PrimerNombre, ''))) AS PrimerNombre,
+                    LTRIM(RTRIM(ISNULL(pp.SegundoNombre, ''))) AS SegundoNombre,
+                    LTRIM(RTRIM(ISNULL(pp.ApellidoPaterno, ''))) AS ApellidoPaterno,
+                    LTRIM(RTRIM(ISNULL(pp.ApellidoMaterno, ''))) AS ApellidoMaterno,
+                    CAST(ISNULL(cl.IDCategoriaCliente, 0) AS varchar(20)) AS CodigoCategoriaCliente,
+                    LTRIM(RTRIM(ISNULL(catCli.Codigo, ''))) AS CodigoRealCategoriaCliente,
+                    LTRIM(RTRIM(ISNULL(catCli.Descripcion, ''))) AS DescripcionCategoriaCliente,
+                    CAST(ISNULL(cl.IDTipoCliente, 0) AS varchar(20)) AS CodigoTipoCliente,
+                    CAST(ISNULL(cl.IDCaracteristica1, 0) AS varchar(20)) AS CodigoTipoNegocio,
+                    NULLIF(LTRIM(RTRIM(pp.Email)), '') AS Email,
+                    '' AS Telefono,
+                    '' AS Contacto,
+                    '' AS PuestoContacto,
+                    CAST(ISNULL(pp.ExceptuadoDePercepcion, 0) AS bit) AS ExceptuadoPercepcion,
+                    LTRIM(RTRIM(ISNULL(pp.Observacion, ''))) AS Observacion,
+                    CAST(ISNULL(pp.Activo, 0) AS bit) AS EstadoCliente,
+                    ISNULL(d.PKID, cl.PKID) AS ID_Direccion,
+                    CAST(ISNULL(d.DireccionPrincipal, 1) AS bit) AS EsPrincipal,
+                    'FIS' AS CodigoTipoDireccion,
+                    LTRIM(RTRIM(ISNULL(d.Descripcion, 'SIN DIRECCION'))) AS Direccion,
+                    '' AS Referencia,
+                    RIGHT('0' + CAST(ISNULL(d.IDDepartamento, 15) AS varchar(2)), 2) AS CodigoDepartamento,
+                    CAST(ISNULL(d.IDProvincia, 0) AS varchar(10)) AS CodigoProvincia,
+                    CAST(ISNULL(d.IDDistrito, 0) AS varchar(10)) AS CodigoDistrito,
+                    '150101' AS Ubigeo,
+                    CAST(0.00000000 AS decimal(10,8)) AS Latitud,
+                    CAST(0.00000000 AS decimal(11,8)) AS Longitud,
+                    CAST(ISNULL(d.Activo, 1) AS bit) AS EstadoDireccion,
+                    LTRIM(RTRIM(ISNULL(cl.Campo1, ''))) AS Campo1,
+                    LTRIM(RTRIM(ISNULL(cl.Campo2, ''))) AS Campo2,
+                    LTRIM(RTRIM(ISNULL(cl.Campo3, ''))) AS Campo3,
+                    LTRIM(RTRIM(ISNULL(cl.Campo4, ''))) AS Campo4,
+                    ISNULL(cl.IDCaracteristica1, 0) AS C1, ISNULL(cl.IDCaracteristica2, 0) AS C2,
+                    ISNULL(cl.IDCaracteristica3, 0) AS C3, ISNULL(cl.IDCaracteristica4, 0) AS C4,
+                    ISNULL(cl.IDCaracteristica5, 0) AS C5, ISNULL(cl.IDCaracteristica6, 0) AS C6,
+                    ISNULL(cl.IDCaracteristica7, 0) AS C7, ISNULL(cl.IDCaracteristica8, 0) AS C8,
+                    ISNULL(cl.IDCaracteristica9, 0) AS C9, ISNULL(cl.IDCaracteristica10, 0) AS C10,
+                    ISNULL(cl.IDCaracteristica11, 0) AS C11, ISNULL(cl.IDCaracteristica12, 0) AS C12,
+                    ISNULL(cl.IDCaracteristica13, 0) AS C13, ISNULL(cl.IDCaracteristica14, 0) AS C14,
+                    ISNULL(cl.IDCaracteristica15, 0) AS C15, ISNULL(cl.IDCaracteristica16, 0) AS C16,
+                    ISNULL(cl.IDCaracteristica17, 0) AS C17, ISNULL(cl.IDCaracteristica18, 0) AS C18,
+                    ISNULL(cl.IDCaracteristica19, 0) AS C19, ISNULL(cl.IDCaracteristica20, 0) AS C20,
+                    ISNULL(cl.IDCaracteristica21, 0) AS C21, ISNULL(cl.IDCaracteristica22, 0) AS C22,
+                    ISNULL(cl.IDCaracteristica23, 0) AS C23, ISNULL(cl.IDCaracteristica24, 0) AS C24,
+                    ISNULL(cl.IDCaracteristica25, 0) AS C25, ISNULL(cl.IDCaracteristica26, 0) AS C26,
+                    ISNULL(cl.IDCaracteristica27, 0) AS C27, ISNULL(cl.IDCaracteristica28, 0) AS C28,
+                    ISNULL(cl.IDCaracteristica29, 0) AS C29, ISNULL(cl.IDCaracteristica30, 0) AS C30,
+                    ISNULL(cl.IDCaracteristica31, 0) AS C31, ISNULL(cl.IDCaracteristica32, 0) AS C32,
+                    ISNULL(cl.IDCaracteristica33, 0) AS C33, ISNULL(cl.IDCaracteristica34, 0) AS C34,
+                    ISNULL(cl.IDCaracteristica35, 0) AS C35, ISNULL(cl.IDCaracteristica36, 0) AS C36,
+                    ISNULL(cl.IDCaracteristica37, 0) AS C37, ISNULL(cl.IDCaracteristica38, 0) AS C38,
+                    ISNULL(cl.IDCaracteristica39, 0) AS C39, ISNULL(cl.IDCaracteristica40, 0) AS C40
+                FROM dbo.Cliente cl WITH (NOLOCK)
+                INNER JOIN dbo.Persona pp WITH (NOLOCK) ON pp.PKID = cl.PKID
+                LEFT JOIN dbo.CategoriaCliente catCli WITH (NOLOCK) ON catCli.PKID = cl.IDCategoriaCliente
+                OUTER APPLY (
+                    SELECT TOP 1
+                        dd.PKID,
+                        dd.Descripcion,
+                        dd.DireccionPrincipal,
+                        dd.IDDepartamento,
+                        dd.IDProvincia,
+                        dd.IDDistrito,
+                        dd.Activo
+                    FROM dbo.Direccion dd WITH (NOLOCK)
+                    WHERE dd.IDPersona = cl.PKID
+                    ORDER BY ISNULL(dd.DireccionPrincipal, 0) DESC, dd.PKID DESC
+                ) d
+                WHERE cl.PKID IN ({inClause});";
 
             var catalogo = await CargarCatalogoCaracteristicasAsync(ct);
 
@@ -2148,6 +2517,7 @@ namespace IntegradorFlexForce.Services
             while (await reader.ReadAsync(ct))
             {
                 var caractDict = new Dictionary<string, object>();
+                string descGiroC1 = "";
                 for (int i = 1; i <= 40; i++)
                 {
                     int idCaract = reader.GetInt32(reader.GetOrdinal($"C{i}"));
@@ -2156,6 +2526,9 @@ namespace IntegradorFlexForce.Services
                         string descCaract = catalogo.TryGetValue(idCaract, out var nom) && !string.IsNullOrWhiteSpace(nom)
                             ? nom.Trim()
                             : $"Caract_{idCaract}";
+
+                        if (i == 1 && catalogo.TryGetValue(idCaract, out var nomGiro) && !string.IsNullOrWhiteSpace(nomGiro))
+                            descGiroC1 = nomGiro.Trim();
 
                         caractDict[$"IDCaracteristica{i}"] = idCaract;
                         caractDict[i == 1 ? "TipoNegocio_Giro" : $"Caracteristica_{i}"] = descCaract;
@@ -2167,7 +2540,7 @@ namespace IntegradorFlexForce.Services
                 {
                     ID_Cliente = reader.GetInt32(reader.GetOrdinal("ID_Cliente")),
                     CodigoCliente = reader.GetString(reader.GetOrdinal("CodigoCliente")),
-                    TipoPersona = reader.GetValue(reader.GetOrdinal("TipoPersona")).ToString() ?? "3",
+                    TipoPersona = reader.GetValue(reader.GetOrdinal("TipoPersona")).ToString() ?? "NAT",
                     TipoDocIdentidad = reader.GetString(reader.GetOrdinal("TipoDocIdentidad")),
                     DocIdentidad = reader.GetString(reader.GetOrdinal("DocIdentidad")),
                     NombreCompleto = reader.GetString(reader.GetOrdinal("NombreCompleto")),
@@ -2177,8 +2550,11 @@ namespace IntegradorFlexForce.Services
                     ApellidoPaterno = reader.GetString(reader.GetOrdinal("ApellidoPaterno")),
                     ApellidoMaterno = reader.GetString(reader.GetOrdinal("ApellidoMaterno")),
                     CodigoCategoriaCliente = reader.GetValue(reader.GetOrdinal("CodigoCategoriaCliente")).ToString() ?? "CAT_A",
+                    CodigoRealCategoriaCliente = reader.GetString(reader.GetOrdinal("CodigoRealCategoriaCliente")),
+                    DescripcionCategoriaCliente = reader.GetString(reader.GetOrdinal("DescripcionCategoriaCliente")),
                     CodigoTipoCliente = reader.GetValue(reader.GetOrdinal("CodigoTipoCliente")).ToString() ?? "GENERAL",
                     CodigoTipoNegocio = reader.GetValue(reader.GetOrdinal("CodigoTipoNegocio")).ToString() ?? "0",
+                    DescripcionTipoNegocio = descGiroC1,
                     Email = reader.IsDBNull(reader.GetOrdinal("Email")) ? null : reader.GetString(reader.GetOrdinal("Email")),
                     Telefono = reader.GetString(reader.GetOrdinal("Telefono")),
                     Contacto = reader.GetString(reader.GetOrdinal("Contacto")),
@@ -2342,6 +2718,9 @@ namespace IntegradorFlexForce.Services
             cmd.Parameters.AddWithValue("@Campo4", (object?)c.Campo4 ?? DBNull.Value);
             cmd.Parameters.AddWithValue("@Campo5", DBNull.Value);
             cmd.Parameters.AddWithValue("@CaracteristicasJson", (object?)c.CaracteristicasJson ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@CodigoRealCategoriaCliente", string.IsNullOrWhiteSpace(c.CodigoRealCategoriaCliente) ? DBNull.Value : c.CodigoRealCategoriaCliente);
+            cmd.Parameters.AddWithValue("@DescripcionCategoriaCliente", string.IsNullOrWhiteSpace(c.DescripcionCategoriaCliente) ? DBNull.Value : c.DescripcionCategoriaCliente);
+            cmd.Parameters.AddWithValue("@DescripcionTipoNegocio", string.IsNullOrWhiteSpace(c.DescripcionTipoNegocio) ? DBNull.Value : c.DescripcionTipoNegocio);
 
             var paramOut = new SqlParameter("@IDClienteGenerado", SqlDbType.Int)
             {

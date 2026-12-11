@@ -16,15 +16,17 @@ namespace IntegradorFlexForce.Services
     {
         private readonly string _connectionStringForce;
         private readonly string _connectionStringAntiguo;
+        private readonly SyncStockEngine _syncStockEngine;
         private readonly ILogger<SyncComprobantesEngine> _logger;
         private readonly SemaphoreSlim _execLock = new(1, 1);
 
         private readonly ComprobanteStatusDto _status = new();
         private List<ComprobanteAlineadoDto> _ultimoAnalisis = new();
 
-        public SyncComprobantesEngine(IConfiguration configuration, ILogger<SyncComprobantesEngine> logger)
+        public SyncComprobantesEngine(IConfiguration configuration, SyncStockEngine syncStockEngine, ILogger<SyncComprobantesEngine> logger)
         {
             _logger = logger;
+            _syncStockEngine = syncStockEngine;
             _connectionStringForce = configuration.GetConnectionString("ForceGVD")
                 ?? throw new InvalidOperationException("Cadena de conexión 'ForceGVD' no configurada.");
             _connectionStringAntiguo = configuration.GetConnectionString("ERPAntiguo")
@@ -524,6 +526,9 @@ namespace IntegradorFlexForce.Services
                 using (var r = await cmd.ExecuteReaderAsync(ct))
                     while (await r.ReadAsync(ct))
                         vendForceByExtra[r.GetInt32(1)] = r.GetInt32(0);
+
+                // Asegurar que almacenes y sucursales secundarios estén sincronizados en Force
+                await _syncStockEngine.SincronizarAlmacenesSecundariosAsync(ct);
 
                 // Almacenes
                 using (var cmd = new SqlCommand("SELECT ID, IDExtra FROM dbo.inv_Almacen WITH (NOLOCK) WHERE Eliminado = 0 AND IDExtra IS NOT NULL;", connForce))

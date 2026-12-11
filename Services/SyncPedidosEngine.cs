@@ -16,16 +16,18 @@ namespace IntegradorFlexForce.Services
     {
         private readonly string _connectionStringForce;
         private readonly string _connectionStringAntiguo;
+        private readonly SyncStockEngine _syncStockEngine;
         private readonly ILogger<SyncPedidosEngine> _logger;
         private static readonly SemaphoreSlim _execLock = new(1, 1);
 
         private readonly PedidoStatusDto _status = new();
         private List<PedidoAlineadoDto> _ultimoAnalisis = new();
 
-        public SyncPedidosEngine(IConfiguration config, ILogger<SyncPedidosEngine> logger)
+        public SyncPedidosEngine(IConfiguration config, SyncStockEngine syncStockEngine, ILogger<SyncPedidosEngine> logger)
         {
             _connectionStringForce = config.GetConnectionString("ForceGVD") ?? "";
             _connectionStringAntiguo = config.GetConnectionString("ERPAntiguo") ?? "";
+            _syncStockEngine = syncStockEngine;
             _logger = logger;
         }
 
@@ -454,6 +456,9 @@ namespace IntegradorFlexForce.Services
                 using (var r = await cmd.ExecuteReaderAsync(ct))
                     while (await r.ReadAsync(ct))
                         unidForceByExtra[r.GetInt32(1)] = r.GetInt32(0);
+
+                // Asegurar que almacenes y sucursales secundarios estén sincronizados en Force
+                await _syncStockEngine.SincronizarAlmacenesSecundariosAsync(ct);
 
                 // Almacenes
                 using (var cmd = new SqlCommand("SELECT ID, IDExtra FROM dbo.inv_Almacen WITH (NOLOCK) WHERE Eliminado = 0 AND IDExtra IS NOT NULL;", connForce))

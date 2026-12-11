@@ -146,6 +146,14 @@ BEGIN
         SELECT TOP 1 @IDCategoria = ID FROM dbo.prd_CategoriaProducto WHERE ID = 9;
         IF @IDCategoria IS NULL
             SELECT TOP 1 @IDCategoria = ID FROM dbo.prd_CategoriaProducto WHERE Estado = 1 ORDER BY ID;
+        IF @IDCategoria IS NULL
+            SELECT TOP 1 @IDCategoria = ID FROM dbo.prd_CategoriaProducto ORDER BY ID;
+        IF @IDCategoria IS NULL
+        BEGIN
+            INSERT INTO dbo.prd_CategoriaProducto (Codigo, Nombre, Estado, FechaCreacion, FechaModificacion)
+            VALUES ('GEN', 'GENERAL', 1, GETDATE(), GETDATE());
+            SET @IDCategoria = SCOPE_IDENTITY();
+        END
 
         -- -------------------------------------------------------------
         -- D. RESOLVER O CREAR PROVEEDOR (prd_Proveedor)
@@ -333,27 +341,40 @@ BEGIN
         -- -------------------------------------------------------------
         -- G. SINCRONIZAR IMPUESTO DE PRODUCTO (dbo.ImpuestoProducto)
         -- -------------------------------------------------------------
-        DECLARE @PorcentajeImpuesto decimal(18,2) = CASE WHEN @EsInafecto = 1 THEN 0.00 ELSE 18.00 END;
-        DECLARE @Inafecto bit = ISNULL(@EsInafecto, 0);
+        IF OBJECT_ID('dbo.ImpuestoProducto', 'U') IS NOT NULL
+        BEGIN
+            DECLARE @PorcentajeImpuesto decimal(18,2) = CASE WHEN @EsInafecto = 1 THEN 0.00 ELSE 18.00 END;
+            DECLARE @Inafecto bit = ISNULL(@EsInafecto, 0);
+            DECLARE @IDImpuestoRef int = 1;
 
-        IF EXISTS (SELECT 1 FROM dbo.ImpuestoProducto WHERE IDProducto = @IDProducto AND IDImpuesto = 1)
-        BEGIN
-            UPDATE dbo.ImpuestoProducto
-            SET PorcentajeImpuesto    = @PorcentajeImpuesto,
-                Inafecto              = @Inafecto,
-                Exonerado             = 0,
-                ImpuestoAfectaAlCosto = 0
-            WHERE IDProducto = @IDProducto AND IDImpuesto = 1
-              AND (PorcentajeImpuesto <> @PorcentajeImpuesto OR Inafecto <> @Inafecto);
-        END
-        ELSE
-        BEGIN
-            INSERT INTO dbo.ImpuestoProducto (
-                IDProducto, IDImpuesto, PorcentajeImpuesto, Inafecto, Exonerado, ImpuestoAfectaAlCosto
-            )
-            VALUES (
-                @IDProducto, 1, @PorcentajeImpuesto, @Inafecto, 0, 0
-            );
+            IF OBJECT_ID('dbo.Impuesto', 'U') IS NOT NULL
+            BEGIN
+                SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto WHERE ID = 1;
+                IF @IDImpuestoRef IS NULL SELECT TOP 1 @IDImpuestoRef = ID FROM dbo.Impuesto ORDER BY ID;
+            END
+
+            IF @IDImpuestoRef IS NOT NULL
+            BEGIN
+                IF EXISTS (SELECT 1 FROM dbo.ImpuestoProducto WHERE IDProducto = @IDProducto AND IDImpuesto = @IDImpuestoRef)
+                BEGIN
+                    UPDATE dbo.ImpuestoProducto
+                    SET PorcentajeImpuesto    = @PorcentajeImpuesto,
+                        Inafecto              = @Inafecto,
+                        Exonerado             = 0,
+                        ImpuestoAfectaAlCosto = 0
+                    WHERE IDProducto = @IDProducto AND IDImpuesto = @IDImpuestoRef
+                      AND (PorcentajeImpuesto <> @PorcentajeImpuesto OR Inafecto <> @Inafecto);
+                END
+                ELSE
+                BEGIN
+                    INSERT INTO dbo.ImpuestoProducto (
+                        IDProducto, IDImpuesto, PorcentajeImpuesto, Inafecto, Exonerado, ImpuestoAfectaAlCosto
+                    )
+                    VALUES (
+                        @IDProducto, @IDImpuestoRef, @PorcentajeImpuesto, @Inafecto, 0, 0
+                    );
+                END
+            END
         END
 
         COMMIT TRANSACTION;
