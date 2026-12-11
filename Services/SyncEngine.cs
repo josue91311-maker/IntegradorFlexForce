@@ -2364,6 +2364,7 @@ namespace IntegradorFlexForce.Services
             {
                 await RegistrarInicioLoteAsync(transaccion, runCt);
                 await AsegurarEsquemaBDForceAsync(runCt);
+                await SincronizarMaestrosSecundariosClientesAsync(loteId, runCt);
 
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(runCt);
@@ -2383,28 +2384,38 @@ namespace IntegradorFlexForce.Services
                     cmd.Parameters.AddWithValue("@CodigoClienteEspecifico", DBNull.Value);
                 }
 
-                await cmd.ExecuteNonQueryAsync(runCt);
+                int escaneados = 0, modificados = 0, nuevos = 0;
+                using (var rdr = await cmd.ExecuteReaderAsync(runCt))
+                {
+                    if (await rdr.ReadAsync(runCt))
+                    {
+                        escaneados = rdr.IsDBNull(0) ? 0 : Convert.ToInt32(rdr.GetValue(0));
+                        modificados = rdr.FieldCount > 1 && !rdr.IsDBNull(1) ? Convert.ToInt32(rdr.GetValue(1)) : 0;
+                        nuevos = rdr.FieldCount > 2 && !rdr.IsDBNull(2) ? Convert.ToInt32(rdr.GetValue(2)) : 0;
+                    }
+                }
 
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = "EXITOSO";
-                transaccion.TotalEscaneados = 123711;
-                transaccion.TotalModificados = 123711;
-                transaccion.TotalNuevos = 0;
+                transaccion.TotalEscaneados = escaneados;
+                transaccion.TotalModificados = modificados;
+                transaccion.TotalNuevos = nuevos;
                 transaccion.TotalErrores = 0;
 
                 await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "INFO", null, null, 
-                    $"Sincronización masiva de características completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, CancellationToken.None);
+                    $"Sincronización masiva de características completada con éxito en {transaccion.DuracionSegundos:N1} seg ({escaneados:N0} evaluados, {modificados:N0} mod, {nuevos:N0} nuevos).", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
-                _currentStatus.UltimoLoteProcesados = 123711;
-                _currentStatus.UltimoLoteModificados = 123711;
+                _currentStatus.UltimoLoteProcesados = modificados + nuevos;
+                _currentStatus.UltimoLoteModificados = modificados;
+                _currentStatus.UltimoLoteNuevos = nuevos;
                 _currentStatus.UltimoLoteErrores = 0;
                 _currentStatus.EstadoActual = "COMPLETADO";
-                _currentStatus.FaseDetalle = $"Carga masiva de características completada en {swTotal.Elapsed:mm\\:ss}.";
+                _currentStatus.FaseDetalle = $"Carga masiva de características completada en {swTotal.Elapsed:mm\\:ss}: {modificados:N0} actualizados, {nuevos:N0} nuevos.";
                 _currentStatus.ProgresoActual = 1;
                 _currentStatus.ProgresoTotal = 1;
 
@@ -2419,6 +2430,8 @@ namespace IntegradorFlexForce.Services
                 await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "WARN", null, null,
                     "Carga masiva de características detenida manualmente por el usuario.", null, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
                 _currentStatus.EstadoActual = "DETENIDO";
                 _currentStatus.FaseDetalle = "Carga masiva de características detenida por el usuario.";
                 return transaccion;
@@ -2435,10 +2448,14 @@ namespace IntegradorFlexForce.Services
                 await RegistrarLogAsync(loteId, "CARACTERISTICAS_CLIENTES_MASIVO", "ERROR", null, null, 
                     "Error al ejecutar carga masiva de características: " + ex.Message, ex.ToString(), CancellationToken.None);
 
+                _logger.LogError(ex, "Error en carga masiva de características.");
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.UltimoLoteErrores = 1;
                 _currentStatus.EstadoActual = "ERROR";
                 _currentStatus.FaseDetalle = "Error en carga masiva de características: " + ex.Message;
 
-                throw;
+                return transaccion;
             }
             finally
             {
@@ -2483,6 +2500,7 @@ namespace IntegradorFlexForce.Services
             {
                 await RegistrarInicioLoteAsync(transaccion, runCt);
                 await AsegurarEsquemaBDForceAsync(runCt);
+                await SincronizarMaestrosSecundariosClientesAsync(loteId, runCt);
 
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(runCt);
@@ -2502,28 +2520,38 @@ namespace IntegradorFlexForce.Services
                     cmd.Parameters.AddWithValue("@CodigoClienteEspecifico", DBNull.Value);
                 }
 
-                await cmd.ExecuteNonQueryAsync(runCt);
+                int escaneados = 0, modificados = 0, nuevos = 0;
+                using (var rdr = await cmd.ExecuteReaderAsync(runCt))
+                {
+                    if (await rdr.ReadAsync(runCt))
+                    {
+                        escaneados = rdr.IsDBNull(0) ? 0 : Convert.ToInt32(rdr.GetValue(0));
+                        modificados = rdr.FieldCount > 1 && !rdr.IsDBNull(1) ? Convert.ToInt32(rdr.GetValue(1)) : 0;
+                        nuevos = rdr.FieldCount > 2 && !rdr.IsDBNull(2) ? Convert.ToInt32(rdr.GetValue(2)) : 0;
+                    }
+                }
 
                 swTotal.Stop();
                 transaccion.FechaFin = DateTime.Now;
                 transaccion.DuracionSegundos = (decimal)swTotal.Elapsed.TotalSeconds;
                 transaccion.Estado = "EXITOSO";
-                transaccion.TotalEscaneados = 897489;
-                transaccion.TotalModificados = 53155;
-                transaccion.TotalNuevos = 0;
+                transaccion.TotalEscaneados = escaneados;
+                transaccion.TotalModificados = modificados;
+                transaccion.TotalNuevos = nuevos;
                 transaccion.TotalErrores = 0;
 
                 await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "INFO", null, null, 
-                    $"Sincronización masiva de Rutas y Zonas completada con éxito en {transaccion.DuracionSegundos:N1} seg.", null, CancellationToken.None);
+                    $"Sincronización masiva de Rutas y Zonas completada con éxito en {transaccion.DuracionSegundos:N1} seg ({escaneados:N0} origen, {modificados:N0} vínculos vigentes).", null, CancellationToken.None);
 
                 _currentStatus.UltimaEjecucion = DateTime.Now;
                 _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
-                _currentStatus.UltimoLoteProcesados = 53155;
-                _currentStatus.UltimoLoteModificados = 53155;
+                _currentStatus.UltimoLoteProcesados = modificados;
+                _currentStatus.UltimoLoteModificados = modificados;
+                _currentStatus.UltimoLoteZonasActualizadas = modificados;
                 _currentStatus.UltimoLoteErrores = 0;
                 _currentStatus.EstadoActual = "COMPLETADO";
-                _currentStatus.FaseDetalle = $"Carga masiva de Rutas y Zonas completada en {swTotal.Elapsed:mm\\:ss}.";
+                _currentStatus.FaseDetalle = $"Carga masiva de Rutas y Zonas completada en {swTotal.Elapsed:mm\\:ss}: {modificados:N0} vínculos procesados.";
                 _currentStatus.ProgresoActual = 1;
                 _currentStatus.ProgresoTotal = 1;
 
@@ -2538,6 +2566,8 @@ namespace IntegradorFlexForce.Services
                 await RegistrarFinLoteAsync(transaccion, CancellationToken.None);
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "WARN", null, null,
                     "Carga masiva de Rutas y Zonas detenida manualmente por el usuario.", null, CancellationToken.None);
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
                 _currentStatus.EstadoActual = "DETENIDO";
                 _currentStatus.FaseDetalle = "Carga masiva de Rutas y Zonas detenida por el usuario.";
                 return transaccion;
@@ -2554,10 +2584,14 @@ namespace IntegradorFlexForce.Services
                 await RegistrarLogAsync(loteId, "ZONAS_RUTAS_MASIVO", "ERROR", null, null, 
                     "Error al ejecutar carga masiva de Rutas y Zonas: " + ex.Message, ex.ToString(), CancellationToken.None);
 
+                _logger.LogError(ex, "Error en carga masiva de Rutas y Zonas.");
+                _currentStatus.UltimaEjecucion = DateTime.Now;
+                _currentStatus.UltimaDuracionSegundos = Math.Round(swTotal.Elapsed.TotalSeconds, 2);
+                _currentStatus.UltimoLoteErrores = 1;
                 _currentStatus.EstadoActual = "ERROR";
                 _currentStatus.FaseDetalle = "Error en carga masiva de Rutas y Zonas: " + ex.Message;
 
-                throw;
+                return transaccion;
             }
             finally
             {

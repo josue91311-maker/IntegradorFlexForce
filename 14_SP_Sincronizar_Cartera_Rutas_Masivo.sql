@@ -165,6 +165,7 @@ BEGIN
     IF @TotalRegistrosOrigen = 0
     BEGIN
         PRINT '>>> No se encontraron registros para procesar.';
+        SELECT 0 AS Escaneados, 0 AS Modificados, 0 AS Nuevos;
         RETURN;
     END
 
@@ -283,8 +284,8 @@ BEGIN
     -- Insertar rutas nuevas si no existen
     INSERT INTO dbo.rut_Ruta (Codigo, Nombre, IDVendedor, Estado, FechaCreacion, FechaModificacion, Eliminado)
     SELECT 
-        rm.CodigoRuta,
-        'RUTA ' + rm.CodigoRuta,
+        LEFT(rm.CodigoRuta, 20),
+        'RUTA ' + LEFT(rm.CodigoRuta, 20),
         rm.IDVendedor,
         1, GETDATE(), GETDATE(), 0
     FROM #TmpRutasMapeadas rm
@@ -499,7 +500,10 @@ BEGIN
           WHERE dz2.IDDireccion = dz.IDDireccion AND dz2.EsPrincipalVenta = 1
       );
 
+    DECLARE @TotalVigentes int = (SELECT COUNT(1) FROM #TmpDZ_Vigentes);
     DECLARE @DuracionSegundos int = DATEDIFF(SECOND, @HoraInicio, GETDATE());
     PRINT '>>> Sincronización masiva de Cartera y Rutas completada con éxito en ' + CAST(@DuracionSegundos AS varchar(20)) + ' segundos.';
+
+    SELECT @TotalRegistrosOrigen AS Escaneados, @TotalVigentes AS Modificados, 0 AS Nuevos;
 END
 GO

@@ -234,10 +234,13 @@ BEGIN
     WHERE cc.IDCliente IS NULL;
 
     DECLARE @TotalInserts int = @@ROWCOUNT;
+    DECLARE @TotalEscaneados int = (SELECT COUNT(1) FROM #TmpCaractConJson);
 
     PRINT '>>> ¡Sincronización Completada con Éxito!';
     PRINT '    Registros actualizados en cli_CamposCliente: ' + CAST(@TotalUpdates AS varchar(20));
     PRINT '    Registros insertados en cli_CamposCliente:   ' + CAST(@TotalInserts AS varchar(20));
+
+    SELECT @TotalEscaneados AS Escaneados, @TotalUpdates AS Modificados, @TotalInserts AS Nuevos;
 END
 GO
 

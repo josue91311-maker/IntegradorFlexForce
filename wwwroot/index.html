@@ -7467,6 +7467,7 @@ async function ejecutarSincronizacion(modo) {
                         return;
                     }
                     mostrarToast(data.message || 'Proceso iniciado correctamente.', 'success');
+                    syncCliEstabaCorriendo = true;
                     cargarEstado();
                 } catch (e) {
                     mostrarToast('Error al ejecutar sincronización: ' + e.message, 'error');
@@ -7503,6 +7504,7 @@ async function ejecutarSincronizacion(modo) {
                         return;
                     }
                     mostrarToast(data.message || 'Proceso masivo iniciado correctamente.', 'success');
+                    syncCliEstabaCorriendo = true;
                     cargarEstado();
                 } catch (e) {
                     mostrarToast('Error al iniciar carga masiva: ' + e.message, 'error');
@@ -7539,6 +7541,7 @@ async function ejecutarSincronizacion(modo) {
                         return;
                     }
                     mostrarToast(data.message || 'Proceso masivo iniciado correctamente.', 'success');
+                    syncCliEstabaCorriendo = true;
                     cargarEstado();
                 } catch (e) {
                     mostrarToast('Error al iniciar carga masiva de zonas: ' + e.message, 'error');
