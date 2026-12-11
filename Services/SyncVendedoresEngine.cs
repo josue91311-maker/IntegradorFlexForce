@@ -65,7 +65,7 @@ namespace IntegradorFlexForce.Services
                 if (!string.IsNullOrEmpty(path))
                 {
                     var sqlContent = await File.ReadAllTextAsync(path, ct);
-                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]+$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]*", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                     var bloques = Regex.Split(sqlContent, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                     foreach (var bloque in bloques)
                     {

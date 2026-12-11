@@ -95,8 +95,8 @@ namespace IntegradorFlexForce.Services
                 if (!string.IsNullOrEmpty(path))
                 {
                     var sqlContent = await File.ReadAllTextAsync(path, ct);
-                    // Eliminar USE [...] para mantener siempre la BD destino configurada
-                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]+$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                    // Eliminar USE [...] tanto en CRLF como LF para mantener siempre la BD destino configurada
+                    sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]*", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
                     // Protección: nunca crear SPs con suplantación (evita error 15517 si el owner 'dbo' de la BD está huérfano)
                     sqlContent = Regex.Replace(sqlContent, @"WITH\s+EXECUTE\s+AS\s+OWNER", "", RegexOptions.IgnoreCase);
                     // Calificar explícitamente la BD fuente en OPENQUERY(SVBD7524, ...) para no caer en el catálogo por defecto del login remoto

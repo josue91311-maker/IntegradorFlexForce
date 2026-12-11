@@ -22,8 +22,9 @@ namespace IntegradorFlexForce.Services
         private readonly string _forceDbName;
         private readonly ILogger<SyncEngine> _logger;
         private static readonly SemaphoreSlim _syncLock = new(1, 1);
+        private static readonly SemaphoreSlim _schemaLock = new(1, 1);
         private static SyncStatusDto _currentStatus = new();
-        private static bool _esquemaVerificado = false;
+        private static volatile bool _esquemaVerificado = false;
 
         private static HashSet<int> _idsClientesConCambios = new();
         private static HashSet<int> _idsDireccionesZonaConCambios = new();
@@ -54,15 +55,100 @@ namespace IntegradorFlexForce.Services
         private async Task AsegurarEsquemaBDForceAsync(CancellationToken ct)
         {
             if (_esquemaVerificado) return;
+
+            await _schemaLock.WaitAsync(ct);
             try
             {
+                if (_esquemaVerificado) return;
+
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
-                // 1. Crear tablas de control/logs (si es una BD nueva como BDForceVEGALLNESS) y actualizar SPs adaptados a la BD fuente activa
+                // 0. Garantizar SIEMPRE en línea la existencia de las 4 tablas de control, configuración y logs en la BD destino activa
+                const string sqlBootstrapTablasSync = @"
+                    IF OBJECT_ID('dbo.sync_ControlHashes', 'U') IS NULL
+                    BEGIN
+                        CREATE TABLE dbo.sync_ControlHashes (
+                            Entidad             varchar(50)     NOT NULL,
+                            IDOrigen            int             NOT NULL,
+                            Codigo              nvarchar(50)    NOT NULL,
+                            LastHash            varbinary(32)   NOT NULL,
+                            IDDestino           int             NULL,
+                            FechaSincronizacion datetime        NOT NULL DEFAULT (GETDATE()),
+                            EstadoSync          varchar(20)     NOT NULL DEFAULT ('SINCRONIZADO'),
+                            UltimoError         nvarchar(max)   NULL,
+                            CONSTRAINT PK_sync_ControlHashes PRIMARY KEY CLUSTERED (Entidad, IDOrigen)
+                        );
+                        CREATE NONCLUSTERED INDEX IX_sync_ControlHashes_Codigo ON dbo.sync_ControlHashes (Entidad, Codigo);
+                    END;
+
+                    IF OBJECT_ID('dbo.sync_Configuracion', 'U') IS NULL
+                    BEGIN
+                        CREATE TABLE dbo.sync_Configuracion (
+                            Clave               varchar(50)     NOT NULL,
+                            Valor               nvarchar(500)   NOT NULL,
+                            Descripcion         nvarchar(255)   NOT NULL,
+                            FechaModificacion   datetime        NOT NULL DEFAULT (GETDATE()),
+                            CONSTRAINT PK_sync_Configuracion PRIMARY KEY (Clave)
+                        );
+
+                        INSERT INTO dbo.sync_Configuracion (Clave, Valor, Descripcion)
+                        VALUES 
+                        ('SINCRONIZACION_ACTIVA', '0', '1 = Sincronizador automático activo, 0 = Pausado (Solo Manual)'),
+                        ('MODO_EJECUCION', 'INTERVALO', 'INTERVALO (cada X minutos) o PROGRAMADO (hora fija)'),
+                        ('INTERVALO_MINUTOS', '3', 'Minutos entre cada escaneo de huellas (RowHash)'),
+                        ('HORA_INICIO_VENTANA', '05:00', 'Hora inicial permitida para sincronizaciones automáticas'),
+                        ('HORA_FIN_VENTANA', '23:30', 'Hora final permitida para sincronizaciones automáticas'),
+                        ('TAMANO_LOTE', '500', 'Cantidad de registros a procesar por transacción individual'),
+                        ('REINTENTOS_MAXIMOS', '3', 'Intentos automáticos si un cliente individual falla');
+                    END;
+
+                    IF OBJECT_ID('dbo.sync_TransaccionLote', 'U') IS NULL
+                    BEGIN
+                        CREATE TABLE dbo.sync_TransaccionLote (
+                            ID                  bigint IDENTITY(1,1) NOT NULL,
+                            LoteId              uniqueidentifier     NOT NULL,
+                            Entidad             varchar(50)          NOT NULL,
+                            TipoEjecucion       varchar(20)          NOT NULL,
+                            FechaInicio         datetime             NOT NULL DEFAULT (GETDATE()),
+                            FechaFin            datetime             NULL,
+                            DuracionSegundos    decimal(10,2)        NULL,
+                            TotalEscaneados     int                  NOT NULL DEFAULT (0),
+                            TotalNuevos         int                  NOT NULL DEFAULT (0),
+                            TotalModificados    int                  NOT NULL DEFAULT (0),
+                            TotalErrores        int                  NOT NULL DEFAULT (0),
+                            Estado              varchar(20)          NOT NULL DEFAULT ('EN_PROCESO'),
+                            Usuario             nvarchar(50)         NULL DEFAULT ('SYSTEM'),
+                            CONSTRAINT PK_sync_TransaccionLote PRIMARY KEY (ID)
+                        );
+                        CREATE NONCLUSTERED INDEX IX_sync_TransaccionLote_Fecha ON dbo.sync_TransaccionLote (FechaInicio DESC);
+                    END;
+
+                    IF OBJECT_ID('dbo.sync_Log', 'U') IS NULL
+                    BEGIN
+                        CREATE TABLE dbo.sync_Log (
+                            ID                  bigint IDENTITY(1,1) NOT NULL,
+                            LoteId              uniqueidentifier     NULL,
+                            Entidad             varchar(50)          NOT NULL,
+                            Nivel               varchar(20)          NOT NULL,
+                            IDOrigen            int                  NULL,
+                            Codigo              nvarchar(50)         NULL,
+                            Mensaje             nvarchar(500)        NOT NULL,
+                            DetalleTecnico      nvarchar(max)        NULL,
+                            Fecha               datetime             NOT NULL DEFAULT (GETDATE()),
+                            CONSTRAINT PK_sync_Log PRIMARY KEY (ID)
+                        );
+                        CREATE NONCLUSTERED INDEX IX_sync_Log_Fecha_Nivel ON dbo.sync_Log (Fecha DESC, Nivel);
+                        CREATE NONCLUSTERED INDEX IX_sync_Log_IDOrigen ON dbo.sync_Log (IDOrigen);
+                    END;";
+
+                using (var cmdBoot = new SqlCommand(sqlBootstrapTablasSync, conn) { CommandTimeout = 60 })
+                {
+                    await cmdBoot.ExecuteNonQueryAsync(ct);
+                }
+
+                // 1. Actualizar Stored Procedures adaptados a la BD fuente activa (sin depender de CRLF en USE [...])
                 var scripts = new[] { 
-                    "02_Tabla_Control_Hashes_Sync.sql",
-                    "08_Tablas_Logs_Transacciones_Config.sql",
                     "03_SP_Upsert_Cliente_Force.sql", 
                     "07_SP_Vincular_Cliente_Ruta.sql", 
                     "09_SP_Upsert_Cliente_Credito_Catalogo.sql", 
@@ -73,32 +159,39 @@ namespace IntegradorFlexForce.Services
                 };
                 foreach (var fileName in scripts)
                 {
-                    string[] possiblePaths = new[]
+                    try
                     {
-                        Path.Combine(Directory.GetCurrentDirectory(), fileName),
-                        Path.Combine(AppContext.BaseDirectory, fileName),
-                        Path.Combine(AppContext.BaseDirectory, "..", "..", "..", fileName),
-                        Path.Combine(@"C:\Users\iraula.j\Desktop\ProyectoInterfaz\IntegradorFlexForce", fileName)
-                    };
-                    string? path = possiblePaths.FirstOrDefault(File.Exists);
-
-                    if (!string.IsNullOrEmpty(path))
-                    {
-                        var sqlContent = await File.ReadAllTextAsync(path, ct);
-                        // Eliminar cualquier sentencia USE [...] para no cambiar nunca de base de datos destino
-                        sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]+$", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                        // Reemplazar referencias remotas de Linked Server (digalimenta41.dbo.) por la BD fuente configurada (ej. VegaAllnes)
-                        sqlContent = Regex.Replace(sqlContent, @"\[?digalimenta41\]?\.dbo\.", $"[{_sourceDbName}].dbo.", RegexOptions.IgnoreCase);
-
-                        var bloques = Regex.Split(sqlContent, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
-                        foreach (var bloque in bloques)
+                        string[] possiblePaths = new[]
                         {
-                            var b = bloque.Trim();
-                            if (string.IsNullOrWhiteSpace(b) || b.StartsWith("USE ", StringComparison.OrdinalIgnoreCase))
-                                continue;
-                            using var cmdSp = new SqlCommand(b, conn) { CommandTimeout = 60 };
-                            await cmdSp.ExecuteNonQueryAsync(ct);
+                            Path.Combine(Directory.GetCurrentDirectory(), fileName),
+                            Path.Combine(AppContext.BaseDirectory, fileName),
+                            Path.Combine(AppContext.BaseDirectory, "..", "..", "..", fileName),
+                            Path.Combine(@"C:\Users\iraula.j\Desktop\ProyectoInterfaz\IntegradorFlexForce", fileName)
+                        };
+                        string? path = possiblePaths.FirstOrDefault(File.Exists);
+
+                        if (!string.IsNullOrEmpty(path))
+                        {
+                            var sqlContent = await File.ReadAllTextAsync(path, ct);
+                            // CRÍTICO: Usar [^\r\n]* sin '$' al final para eliminar USE [...] tanto en archivos CRLF (\r\n) como LF (\n)
+                            sqlContent = Regex.Replace(sqlContent, @"^\s*USE\s+[^\r\n]*", "", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                            // Reemplazar referencias remotas de Linked Server (digalimenta41.dbo.) por la BD fuente configurada (ej. VegaAllnes)
+                            sqlContent = Regex.Replace(sqlContent, @"\[?digalimenta41\]?\.dbo\.", $"[{_sourceDbName}].dbo.", RegexOptions.IgnoreCase);
+
+                            var bloques = Regex.Split(sqlContent, @"^\s*GO\s*\r?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+                            foreach (var bloque in bloques)
+                            {
+                                var b = bloque.Trim();
+                                if (string.IsNullOrWhiteSpace(b) || b.StartsWith("USE ", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                using var cmdSp = new SqlCommand(b, conn) { CommandTimeout = 60 };
+                                await cmdSp.ExecuteNonQueryAsync(ct);
+                            }
                         }
+                    }
+                    catch (Exception exSp)
+                    {
+                        _logger.LogWarning(exSp, "Advertencia aplicando script {Script} en {ForceDb}: {Msg}", fileName, _forceDbName, exSp.Message);
                     }
                 }
 
@@ -248,9 +341,14 @@ namespace IntegradorFlexForce.Services
                         SELECT 1 FROM dbo.per_Persona p 
                         WHERE p.TipoEntidad = 'PROVEEDOR' AND p.IDProveedor = pr.ID
                     );";
-                using (var cmdFix = new SqlCommand(sqlFixLote, conn) { CommandTimeout = 60 })
+                try
                 {
+                    using var cmdFix = new SqlCommand(sqlFixLote, conn) { CommandTimeout = 60 };
                     await cmdFix.ExecuteNonQueryAsync(ct);
+                }
+                catch (Exception exFix)
+                {
+                    _logger.LogWarning(exFix, "Advertencia en saneamiento inicial de {ForceDb}: {Msg}", _forceDbName, exFix.Message);
                 }
 
                 _esquemaVerificado = true;
@@ -258,6 +356,10 @@ namespace IntegradorFlexForce.Services
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "No se pudo auto-actualizar tablas/procedimientos almacenados en {ForceDb}", _forceDbName);
+            }
+            finally
+            {
+                _schemaLock.Release();
             }
         }
 
@@ -3125,6 +3227,7 @@ namespace IntegradorFlexForce.Services
 
         public async Task GuardarConfiguracionAsync(SyncConfigDto config, CancellationToken ct = default)
         {
+            await AsegurarEsquemaBDForceAsync(ct);
             using var conn = new SqlConnection(_connectionStringForce);
             await conn.OpenAsync(ct);
 
@@ -3192,6 +3295,7 @@ namespace IntegradorFlexForce.Services
         {
             try
             {
+                await AsegurarEsquemaBDForceAsync(ct);
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
@@ -3252,6 +3356,7 @@ namespace IntegradorFlexForce.Services
         {
             try
             {
+                await AsegurarEsquemaBDForceAsync(ct);
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
@@ -3280,6 +3385,7 @@ namespace IntegradorFlexForce.Services
             var logs = new List<SyncLogDto>();
             try
             {
+                await AsegurarEsquemaBDForceAsync(ct);
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
@@ -3323,6 +3429,7 @@ namespace IntegradorFlexForce.Services
             var list = new List<SyncTransaccionDto>();
             try
             {
+                await AsegurarEsquemaBDForceAsync(ct);
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
@@ -3381,6 +3488,7 @@ namespace IntegradorFlexForce.Services
 
             try
             {
+                await AsegurarEsquemaBDForceAsync(ct);
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
