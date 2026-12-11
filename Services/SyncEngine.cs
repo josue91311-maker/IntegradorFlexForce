@@ -432,7 +432,10 @@ namespace IntegradorFlexForce.Services
                 "cat_TipoVendedor",
                 "vnd_EstadoLaboral",
                 "cat_EstadoLaboral",
-                "prd_CategoriaProducto"
+                "prd_CategoriaProducto",
+                "prd_TipoProducto",
+                "prc_TipoListaPrecio",
+                "ctg_TipoCatalogo"
             };
 
             bool existeBdModeloGvd = false;

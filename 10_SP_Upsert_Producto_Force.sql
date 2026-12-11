@@ -719,7 +719,15 @@ BEGIN
         IF @IDListaPrecio IS NULL
         BEGIN
             DECLARE @IDTipoListaDefault int;
-            SELECT TOP 1 @IDTipoListaDefault = ID FROM dbo.prc_TipoListaPrecio WHERE Estado = 1 ORDER BY ID;
+            SELECT TOP 1 @IDTipoListaDefault = ID FROM dbo.prc_TipoListaPrecio WITH (NOLOCK) WHERE Estado = 1 ORDER BY ID;
+            IF @IDTipoListaDefault IS NULL
+                SELECT TOP 1 @IDTipoListaDefault = ID FROM dbo.prc_TipoListaPrecio WITH (NOLOCK) ORDER BY ID;
+            IF @IDTipoListaDefault IS NULL
+            BEGIN
+                INSERT INTO dbo.prc_TipoListaPrecio (Codigo, Nombre, Estado, FechaCreacion, FechaModificacion)
+                VALUES ('GEN', 'GENERAL', 1, GETDATE(), GETDATE());
+                SET @IDTipoListaDefault = SCOPE_IDENTITY();
+            END
 
             DECLARE @CodLista nvarchar(50) = LEFT(LTRIM(RTRIM(ISNULL(@NombreListaPrecio, 'LISTA'))) + '-' + CAST(@ID_ListaPrecio_Origen AS varchar(15)), 50);
 
