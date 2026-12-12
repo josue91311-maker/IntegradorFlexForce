@@ -99,6 +99,11 @@ namespace IntegradorFlexForce.Services
             {
                 if (_esquemaVerificado) return;
 
+                // Usar token independiente para que el cierre/recarga de una petición HTTP del navegador
+                // no interrumpa a la mitad el despliegue inicial de tablas, semillas y SPs.
+                using var bootCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+                ct = bootCts.Token;
+
                 using var conn = new SqlConnection(_connectionStringForce);
                 await conn.OpenAsync(ct);
 
