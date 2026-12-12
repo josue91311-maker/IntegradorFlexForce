@@ -428,11 +428,13 @@ namespace IntegradorFlexForce.Services
         public async Task<SyncPreviewDto> AnalizarCambiosPendientesAsync(CancellationToken ct = default)
         {
             await AsegurarEsquemaBDForceAsync(ct);
+            await SincronizarAlmacenesSecundariosAsync(ct);
             var sw = Stopwatch.StartNew();
             var preview = new SyncPreviewDto { FechaAnalisis = DateTime.Now };
 
             int totalOrigen = 0, totalDestino = 0;
             int insertsDetectados = 0, updatesDetectados = 0;
+            string observacionStock = "100% Sincronizado";
             const int maxDetalle = 500;
             int detalleCount = 0;
 
@@ -592,6 +594,26 @@ namespace IntegradorFlexForce.Services
                         detalleCount++;
                     }
                 }
+                if (insertsDetectados + updatesDetectados > 0)
+                {
+                    observacionStock = $"{insertsDetectados + updatesDetectados:N0} registros requieren actualización de stock";
+                }
+                else if (totalOrigen > 0 && totalDestino == 0)
+                {
+                    using var cmdDiag = new SqlCommand(@"
+                        SELECT 
+                            (SELECT COUNT(1) FROM dbo.prd_Producto WITH (NOLOCK) WHERE IDExtra IS NOT NULL),
+                            (SELECT COUNT(1) FROM dbo.inv_Almacen WITH (NOLOCK) WHERE IDExtra IS NOT NULL);", connForce);
+                    using var rd = await cmdDiag.ExecuteReaderAsync(ct);
+                    if (await rd.ReadAsync(ct))
+                    {
+                        int prodsVinculados = rd.GetInt32(0);
+                        int almsVinculados = rd.GetInt32(1);
+                        observacionStock = prodsVinculados == 0
+                            ? $"Requiere sincronizar Productos primero ({totalOrigen:N0} registros en ERP)"
+                            : $"Sin cruces producto/almacén listos ({prodsVinculados:N0} prods, {almsVinculados:N0} alms)";
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -608,7 +630,7 @@ namespace IntegradorFlexForce.Services
                 InsertsDetectados = insertsDetectados,
                 UpdatesDetectados = updatesDetectados,
                 DeletesBajasDetectados = 0,
-                Observacion = (insertsDetectados + updatesDetectados == 0) ? "100% Sincronizado" : $"{insertsDetectados + updatesDetectados} productos requieren actualización de stock"
+                Observacion = observacionStock
             });
 
             sw.Stop();
