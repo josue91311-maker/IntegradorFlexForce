@@ -265,12 +265,17 @@ namespace IntegradorFlexForce.Services
                     fallbackSucursalId = sucForcePorCod.Values.First().Id;
 
                 // 2. Sincronizar dbo.Almacen (ERP) -> dbo.inv_Almacen (Force) con mismo Código y Nombre real
-                var almsErp = new List<(int Pkid, int IdSucErp, bool EsTransito, string Codigo, string Nombre, string Direccion, bool Activo)>();
+                var almsErp = new List<(int Pkid, int IdSucErp, bool EsTransito, string Codigo, string Nombre, string Direccion, bool Activo, bool RecDist, bool RecCent, bool Importacion, bool SugCompra, bool GestCosto)>();
                 const string sqlAlmErp = @"
                     IF OBJECT_ID('dbo.Almacen', 'U') IS NOT NULL
                         SELECT PKID, ISNULL(IDSucursal, 0), CAST(ISNULL(EsTransito, 0) AS bit),
                                LTRIM(RTRIM(ISNULL(Codigo, ''))), LTRIM(RTRIM(ISNULL(Nombre, ''))),
-                               LTRIM(RTRIM(ISNULL(Direccion, ''))), CAST(ISNULL(Activo, 1) AS bit)
+                               LTRIM(RTRIM(ISNULL(Direccion, ''))), CAST(ISNULL(Activo, 1) AS bit),
+                               CAST(ISNULL(RecepcionDistribuida, 0) AS bit),
+                               CAST(ISNULL(RecepcionCentralizada, 0) AS bit),
+                               CAST(ISNULL(Importacion, 0) AS bit),
+                               CAST(ISNULL(SugerenciaCompra, 0) AS bit),
+                               CAST(ISNULL(GestionaCostoPromedio, 1) AS bit)
                         FROM dbo.Almacen WITH (NOLOCK)
                         WHERE PKID > 0;";
                 using (var cmdA = new SqlCommand(sqlAlmErp, connAntiguo) { CommandTimeout = 60 })
@@ -278,7 +283,11 @@ namespace IntegradorFlexForce.Services
                 {
                     while (await ra.ReadAsync(ct))
                     {
-                        almsErp.Add((ra.GetInt32(0), ra.GetInt32(1), ra.GetBoolean(2), ra.GetString(3), ra.GetString(4), ra.GetString(5), ra.GetBoolean(6)));
+                        almsErp.Add((
+                            ra.GetInt32(0), ra.GetInt32(1), ra.GetBoolean(2),
+                            ra.GetString(3), ra.GetString(4), ra.GetString(5), ra.GetBoolean(6),
+                            ra.GetBoolean(7), ra.GetBoolean(8), ra.GetBoolean(9), ra.GetBoolean(10), ra.GetBoolean(11)
+                        ));
                     }
                 }
 
@@ -303,6 +312,11 @@ namespace IntegradorFlexForce.Services
                 bool hasElim = colsAlmForce.Contains("Eliminado");
                 bool hasFecCre = colsAlmForce.Contains("FechaCreacion");
                 bool hasFecMod = colsAlmForce.Contains("FechaModificacion");
+                bool hasRecDist = colsAlmForce.Contains("RecepcionDistribuida");
+                bool hasRecCent = colsAlmForce.Contains("RecepcionCentralizada");
+                bool hasImport = colsAlmForce.Contains("Importacion");
+                bool hasSugComp = colsAlmForce.Contains("SugerenciaCompra");
+                bool hasGestCosto = colsAlmForce.Contains("GestionaCostoPromedio");
 
                 var almForcePorExtra = new Dictionary<int, (int Id, string Nombre, bool Estado)>();
                 var codigosAlmOcupados = new Dictionary<string, (int Id, int? Extra)>(StringComparer.OrdinalIgnoreCase);
@@ -396,6 +410,11 @@ namespace IntegradorFlexForce.Services
                         if (hasIdSuc && idSucForce > 0) { cols.Add("IDSucursal"); vals.Add("@Suc"); }
                         if (hasDir) { cols.Add("Direccion"); vals.Add("@Dir"); }
                         if (hasTrans) { cols.Add("EsTransito"); vals.Add("@Tr"); }
+                        if (hasRecDist) { cols.Add("RecepcionDistribuida"); vals.Add("@RD"); }
+                        if (hasRecCent) { cols.Add("RecepcionCentralizada"); vals.Add("@RC"); }
+                        if (hasImport) { cols.Add("Importacion"); vals.Add("@Imp"); }
+                        if (hasSugComp) { cols.Add("SugerenciaCompra"); vals.Add("@SC"); }
+                        if (hasGestCosto) { cols.Add("GestionaCostoPromedio"); vals.Add("@GC"); }
                         if (hasEstado) { cols.Add("Estado"); vals.Add("@E"); }
                         if (hasElim) { cols.Add("Eliminado"); vals.Add("0"); }
                         if (hasFecCre) { cols.Add("FechaCreacion"); vals.Add("GETDATE()"); }
@@ -408,6 +427,11 @@ namespace IntegradorFlexForce.Services
                         if (hasIdSuc && idSucForce > 0) cmdInsA.Parameters.AddWithValue("@Suc", idSucForce);
                         if (hasDir) cmdInsA.Parameters.AddWithValue("@Dir", a.Direccion.Length > 250 ? a.Direccion[..250] : a.Direccion);
                         if (hasTrans) cmdInsA.Parameters.AddWithValue("@Tr", a.EsTransito);
+                        if (hasRecDist) cmdInsA.Parameters.AddWithValue("@RD", a.RecDist);
+                        if (hasRecCent) cmdInsA.Parameters.AddWithValue("@RC", a.RecCent);
+                        if (hasImport) cmdInsA.Parameters.AddWithValue("@Imp", a.Importacion);
+                        if (hasSugComp) cmdInsA.Parameters.AddWithValue("@SC", a.SugCompra);
+                        if (hasGestCosto) cmdInsA.Parameters.AddWithValue("@GC", a.GestCosto);
                         if (hasEstado) cmdInsA.Parameters.AddWithValue("@E", a.Activo);
                         await cmdInsA.ExecuteNonQueryAsync(ct);
 
